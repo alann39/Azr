@@ -4,10 +4,11 @@ pub enum Tab {
     Shelf,
     Timer,
     Tasks,
+    Notif,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Play, Tab::Shelf, Tab::Timer, Tab::Tasks];
+    pub const ALL: [Tab; 5] = [Tab::Play, Tab::Shelf, Tab::Timer, Tab::Tasks, Tab::Notif];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -15,8 +16,89 @@ impl Tab {
             Tab::Shelf => "Shelf",
             Tab::Timer => "Timer",
             Tab::Tasks => "Tasks",
+            Tab::Notif => "Notif",
         }
     }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Tab::Play => "play",
+            Tab::Shelf => "shelf",
+            Tab::Timer => "timer",
+            Tab::Tasks => "tasks",
+            Tab::Notif => "notif",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Tab> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "play" => Some(Tab::Play),
+            "shelf" => Some(Tab::Shelf),
+            "timer" => Some(Tab::Timer),
+            "tasks" => Some(Tab::Tasks),
+            "notif" => Some(Tab::Notif),
+            _ => None,
+        }
+    }
+}
+
+pub fn normalize_tab_order(list: &[Tab]) -> [Tab; 5] {
+    let mut out = Vec::with_capacity(5);
+    for &t in list {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    for t in Tab::ALL {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    [out[0], out[1], out[2], out[3], out[4]]
+}
+
+pub fn parse_tab_order(raw: &str) -> [Tab; 5] {
+    let parsed: Vec<Tab> = raw
+        .split([',', ';', ' ', '\t', '\r', '\n'])
+        .filter_map(Tab::from_key)
+        .collect();
+    normalize_tab_order(&parsed)
+}
+
+pub fn serialize_tab_order(order: &[Tab; 5]) -> String {
+    order.map(Tab::key).join(",")
+}
+
+pub fn move_tab(order: &mut [Tab; 5], from: usize, to: usize) -> bool {
+    if from >= order.len() || to >= order.len() || from == to {
+        return false;
+    }
+    let moved = order[from];
+    if from < to {
+        for i in from..to {
+            order[i] = order[i + 1];
+        }
+    } else {
+        for i in (to + 1..=from).rev() {
+            order[i] = order[i - 1];
+        }
+    }
+    order[to] = moved;
+    true
+}
+
+pub fn drag_target_slot(x: f32, cur: usize, centers: &[f32]) -> usize {
+    if centers.is_empty() || cur >= centers.len() {
+        return cur.min(centers.len().saturating_sub(1));
+    }
+    let mut target = cur;
+    while target > 0 && x < centers[target - 1] {
+        target -= 1;
+    }
+    while target + 1 < centers.len() && x > centers[target + 1] {
+        target += 1;
+    }
+    target
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +128,13 @@ pub enum Event {
     Escape,
 }
 
-pub fn step(mode: Mode, ev: Event, open_on: OpenOn, hovering: bool) -> Mode {
+pub fn step_with_default(
+    mode: Mode,
+    ev: Event,
+    open_on: OpenOn,
+    hovering: bool,
+    default_tab: Tab,
+) -> Mode {
     let rest = if hovering { Mode::Peek } else { Mode::Rest };
     match (mode, ev) {
         (_, Event::DragEnter) => Mode::Drop,
@@ -55,8 +143,8 @@ pub fn step(mode: Mode, ev: Event, open_on: OpenOn, hovering: bool) -> Mode {
         (Mode::Drop, _) => Mode::Drop,
         (Mode::Rest, Event::Enter) => Mode::Peek,
         (Mode::Peek, Event::Leave) => Mode::Rest,
-        (Mode::Peek, Event::Dwell) if open_on == OpenOn::Hover => Mode::Open(Tab::Play),
-        (Mode::Rest | Mode::Peek, Event::Click) => Mode::Open(Tab::Play),
+        (Mode::Peek, Event::Dwell) if open_on == OpenOn::Hover => Mode::Open(default_tab),
+        (Mode::Rest | Mode::Peek, Event::Click) => Mode::Open(default_tab),
         (Mode::Open(_), Event::SelectTab(t)) => Mode::Open(t),
         (Mode::Open(_), Event::Leave) => Mode::Rest,
         (Mode::Open(_), Event::Escape) => rest,
@@ -64,10 +152,15 @@ pub fn step(mode: Mode, ev: Event, open_on: OpenOn, hovering: bool) -> Mode {
     }
 }
 
+pub fn step(mode: Mode, ev: Event, open_on: OpenOn, hovering: bool) -> Mode {
+    step_with_default(mode, ev, open_on, hovering, Tab::Play)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
     TimerEnding,
     Download,
+    Notif,
     Player,
     Lyrics,
     Music,
@@ -88,6 +181,7 @@ pub struct Live {
     pub shelf: usize,
     pub glance: bool,
     pub download: bool,
+    pub notif: bool,
     pub wide_music: bool,
 }
 
@@ -97,6 +191,9 @@ pub fn activity(l: &Live) -> Option<Activity> {
     }
     if l.download {
         return Some(Activity::Download);
+    }
+    if l.notif {
+        return Some(Activity::Notif);
     }
     if l.media && l.wide_music {
         return Some(Activity::Player);
@@ -170,9 +267,10 @@ pub fn size(l: Look, dpi: f32) -> Size {
         View::Compact(Activity::Lyrics) => (420.0, 32.0, 16.0),
         View::Compact(Activity::Glance) => (220.0, 30.0, 15.0),
         View::Compact(Activity::Download) => (300.0, 36.0, 18.0),
+        View::Compact(Activity::Notif) => (360.0, 34.0, 17.0),
         View::Compact(Activity::Player) => (540.0, 100.0, 30.0),
         View::Compact(_) => (292.0, 30.0, 15.0),
-        View::Open(Tab::Play | Tab::Tasks) => (600.0, 214.0, 28.0),
+        View::Open(Tab::Play | Tab::Tasks | Tab::Notif) => (600.0, 214.0, 28.0),
         View::Open(_) => (600.0, 176.0, 28.0),
         View::Drop => (520.0, 120.0, 28.0),
     };
@@ -310,22 +408,33 @@ mod tests {
             shelf: 2,
             glance: true,
             download: true,
+            notif: false,
             wide_music: false,
         };
         assert_eq!(activity(&base), Some(Activity::TimerEnding));
         assert_eq!(
             activity(&Live {
                 timer_left_s: Some(300),
+                notif: true,
                 ..base
             }),
             Some(Activity::Download),
-            "unduhan di atas lirik dan musik"
+            "unduhan di atas notifikasi, lirik, dan musik"
         );
         let l = Live {
             timer_left_s: Some(300),
             download: false,
             ..base
         };
+        assert_eq!(
+            activity(&Live {
+                notif: true,
+                wide_music: true,
+                ..l
+            }),
+            Some(Activity::Notif),
+            "notifikasi tampil di atas pemutar/lirik"
+        );
         assert_eq!(
             activity(&Live {
                 wide_music: true,
@@ -471,8 +580,49 @@ mod tests {
             (tasks_sz.w, tasks_sz.h, tasks_sz.radius),
             (600.0, 214.0, 28.0)
         );
+        assert_eq!(Tab::Notif.title(), "Notif");
+        let notif_compact = size(look(Mode::Rest, Some(Activity::Notif)), 1.0);
+        assert_eq!(
+            (notif_compact.w, notif_compact.h, notif_compact.radius),
+            (360.0, 34.0, 17.0)
+        );
+        let notif_sz = size(look(Mode::Open(Tab::Notif), None), 1.0);
+        assert_eq!(
+            (notif_sz.w, notif_sz.h, notif_sz.radius),
+            (600.0, 214.0, 28.0)
+        );
         let b = size(look(Mode::Open(Tab::Play), None), 1.5);
         assert_eq!((b.w, b.radius), (900.0, 42.0));
+    }
+
+    #[test]
+    fn tab_order_parses_reorders_and_opens_custom_default_tab() {
+        assert_eq!(
+            parse_tab_order("tasks, play, unknown, tasks, notif"),
+            [Tab::Tasks, Tab::Play, Tab::Notif, Tab::Shelf, Tab::Timer]
+        );
+        let mut order = Tab::ALL;
+        assert!(move_tab(&mut order, 3, 0));
+        assert_eq!(
+            order,
+            [Tab::Tasks, Tab::Play, Tab::Shelf, Tab::Timer, Tab::Notif]
+        );
+        assert_eq!(serialize_tab_order(&order), "tasks,play,shelf,timer,notif");
+        assert!(!move_tab(&mut order, 2, 2));
+
+        let centers = [100.0, 160.0, 220.0, 280.0, 340.0];
+        assert_eq!(drag_target_slot(95.0, 3, &centers), 0);
+        assert_eq!(drag_target_slot(280.0, 3, &centers), 3);
+        assert_eq!(drag_target_slot(355.0, 0, &centers), 4);
+
+        assert_eq!(
+            step_with_default(Mode::Rest, Event::Click, OpenOn::Click, false, Tab::Tasks),
+            Mode::Open(Tab::Tasks)
+        );
+        assert_eq!(
+            step_with_default(Mode::Peek, Event::Dwell, OpenOn::Hover, true, Tab::Notif),
+            Mode::Open(Tab::Notif)
+        );
     }
 
     #[test]

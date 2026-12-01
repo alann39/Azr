@@ -54,6 +54,7 @@ const WM_AFTERDROP: u32 = WM_APP + 20;
 const WM_DOWNLOAD: u32 = WM_APP + 21;
 const WM_AGENDA: u32 = WM_APP + 23;
 const WM_SEND: u32 = WM_APP + 24;
+const WM_NOTIF: u32 = WM_APP + 25;
 
 const T_DWELL: usize = 1;
 const T_LEAVE: usize = 2;
@@ -76,6 +77,9 @@ const T_DLDONE: usize = 18;
 const T_SEND: usize = 19;
 const T_SENDDONE: usize = 20;
 const T_TESTSEND: usize = 21;
+const T_TAB_HOLD: usize = 22;
+const T_NOTIF_UNCLOAK: usize = 23;
+const TAB_HOLD_MS: u32 = 1000;
 const SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 struct SendSess {
@@ -235,6 +239,28 @@ fn load_notes() -> azr_core::notch::notes::Workspace {
     }
 }
 
+fn tabs_path() -> std::path::PathBuf {
+    crate::paths::config_dir().join("notch_tabs.txt")
+}
+
+fn load_tab_order() -> [Tab; 5] {
+    match std::fs::read_to_string(tabs_path()) {
+        Ok(text) => state::parse_tab_order(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Tab::ALL,
+        Err(e) => {
+            log::line("notch", &format!("urutan tab gagal dibaca: {e}"));
+            Tab::ALL
+        }
+    }
+}
+
+struct TabPress {
+    tab: Tab,
+    start_x: f32,
+    start_y: f32,
+    dragging: bool,
+}
+
 pub struct Notch {
     hwnd: HWND,
     paint: Painter,
@@ -325,6 +351,11 @@ pub struct Notch {
     todo_scroll: usize,
     note_scroll: usize,
     pending_surrogate: Option<u16>,
+    tab_order: [Tab; 5],
+    tab_press: Option<TabPress>,
+    notif_watch: Option<azr_platform::notif::Watch>,
+    inbox: azr_core::notch::notif::Inbox,
+    notif_scroll: usize,
 }
 
 impl Notch {
@@ -490,12 +521,18 @@ impl Notch {
                 todo_scroll: 0,
                 note_scroll: 0,
                 pending_surrogate: None,
+                tab_order: load_tab_order(),
+                tab_press: None,
+                notif_watch: None,
+                inbox: Default::default(),
+                notif_scroll: 0,
             });
             n.refresh();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(n) as isize);
             NOTCH_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             crate::services::register_island(hwnd);
             tracker::install(on_windows_changed);
+            azr_platform::notif::install_hook();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             timer(hwnd, T_WINCHG, 1);
             timer(hwnd, T_START, 1600);
@@ -517,6 +554,7 @@ impl Notch {
                 d.publish_notch();
                 d.update_visibility();
                 d.sync_download_watch();
+                d.sync_notif_watch();
             });
             crate::prefs::listen(hwnd);
             if std::env::var_os("AZR_TEST_SEND").is_some() {
@@ -552,6 +590,7 @@ impl Notch {
             download: (crate::prefs::get().notch_downloads
                 && (self.dl.is_some() || self.dl_done.is_some()))
                 || self.send_compact().is_some(),
+            notif: self.inbox.unread_count() > 0,
             wide_music: crate::prefs::get().notch_idle == 2,
         }
     }
@@ -712,21 +751,82 @@ impl Notch {
         }
     }
 
-    fn ensure_app_icon(&mut self) {
-        let id = self.media_app.clone();
-        if id.is_empty() || self.app_icons.contains_key(&id) {
+    fn ensure_app_icon_for(&mut self, id: &str) {
+        if id.is_empty() || self.app_icons.contains_key(id) {
             return;
+        }
+        if self.app_icons.len() >= 64 {
+            self.app_icons.clear();
         }
         let px = (48.0 * self.dpi).round() as i32;
         let bmp = azr_platform::icons::load(&format!("shell:AppsFolder\\{id}"), px).or_else(|| {
             id.to_ascii_lowercase()
                 .ends_with(".exe")
-                .then(|| azr_platform::wins::enumerate::exe_path_of_running(&id))
+                .then(|| azr_platform::wins::enumerate::exe_path_of_running(id))
                 .flatten()
                 .and_then(|p| azr_platform::icons::load(&p, px))
         });
         let s = bmp.and_then(|b| self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra).ok());
-        self.app_icons.insert(id, s);
+        self.app_icons.insert(id.to_string(), s);
+    }
+
+    fn sync_notif_watch(&mut self) {
+        let active = !self.off;
+        if active && self.notif_watch.is_none() {
+            let hw = self.hwnd.0 as isize;
+            self.notif_watch = Some(azr_platform::notif::spawn(move || post(hw, WM_NOTIF)));
+        } else if !active && self.notif_watch.is_some() {
+            self.notif_watch = None;
+        }
+        azr_platform::notif::set_suppress(active && !self.overlap.fullscreen);
+    }
+
+    fn clamp_notif_scroll(&mut self) {
+        let max = self
+            .inbox
+            .items()
+            .len()
+            .saturating_sub(views::VISIBLE_NOTIFS);
+        self.notif_scroll = self.notif_scroll.min(max);
+    }
+
+    fn on_notif(&mut self) {
+        let mut batches = Vec::new();
+        if let Some(w) = &self.notif_watch {
+            while let Ok(b) = w.snapshots.try_recv() {
+                batches.push(b);
+            }
+        } else {
+            return;
+        }
+        let mut changed = false;
+        let mut new_unread = 0usize;
+        for b in batches {
+            match b {
+                azr_platform::notif::Batch::Snapshot(items) => {
+                    let res = self.inbox.ingest(items);
+                    changed |= res.changed;
+                    new_unread += res.new_unread;
+                }
+                azr_platform::notif::Batch::Synthetic(item) => {
+                    if self.inbox.push_live(item) {
+                        changed = true;
+                        new_unread += 1;
+                    }
+                }
+            }
+        }
+        if self.mode == Mode::Open(Tab::Notif) && self.inbox.mark_all_read() {
+            changed = true;
+        }
+        if new_unread > 0 {
+            azr_platform::notif::hide_native_toasts();
+            timer(self.hwnd, T_NOTIF_UNCLOAK, 4000);
+        }
+        if changed {
+            self.clamp_notif_scroll();
+            self.refresh();
+        }
     }
 
     fn sync_download_watch(&mut self) {
@@ -872,7 +972,14 @@ impl Notch {
         } else {
             OpenOn::Click
         };
-        let next = state::step(self.mode, ev, open_on, self.tracking);
+        let default_tab = if self.look.view == View::Compact(state::Activity::Notif)
+            && matches!(ev, Event::Click | Event::Dwell)
+        {
+            Tab::Notif
+        } else {
+            self.tab_order[0]
+        };
+        let next = state::step_with_default(self.mode, ev, open_on, self.tracking, default_tab);
         if next != self.mode {
             log::line("notch", &format!("{:?} --{ev:?}--> {next:?}", self.mode));
             self.mode = next;
@@ -914,6 +1021,12 @@ impl Notch {
         let view_changed = old.view != new.view || first;
         if !matches!(new.view, View::Open(_)) {
             self.cal_sel = 0;
+            kill(self.hwnd, T_TAB_HOLD);
+            self.tab_press = None;
+        }
+        if new.view == View::Open(Tab::Notif) {
+            self.inbox.mark_all_read();
+            self.clamp_notif_scroll();
         }
         if new.view != View::Open(Tab::Tasks) {
             let _ = self.end_edit(false);
@@ -1041,8 +1154,45 @@ impl Notch {
             self.ensure_events();
         }
         if self.has_media && self.art.is_none() {
-            self.ensure_app_icon();
+            let media_id = self.media_app.clone();
+            self.ensure_app_icon_for(&media_id);
         }
+        if self.look.view == View::Compact(state::Activity::Notif) {
+            if let Some(id) = self
+                .inbox
+                .latest_unread()
+                .or_else(|| self.inbox.items().first())
+                .map(|n| n.app_id.clone())
+            {
+                self.ensure_app_icon_for(&id);
+            }
+        }
+        if self.mode == Mode::Open(Tab::Notif) {
+            let ids: Vec<String> = self
+                .inbox
+                .items()
+                .iter()
+                .skip(self.notif_scroll)
+                .take(views::VISIBLE_NOTIFS)
+                .map(|n| n.app_id.clone())
+                .collect();
+            for id in ids {
+                self.ensure_app_icon_for(&id);
+            }
+        }
+        let notifs = views::NotifView {
+            items: self
+                .inbox
+                .items()
+                .iter()
+                .map(|n| views::NotifItemView {
+                    notif: n,
+                    icon: self.app_icons.get(&n.app_id).and_then(|s| s.as_ref()),
+                })
+                .collect(),
+            unread: self.inbox.unread_count(),
+            scroll: self.notif_scroll,
+        };
         let cal_date = self.cal_date();
         let events = match &self.cal_events {
             Some((d, Some(list))) if *d == cal_date => views::Events::List(list),
@@ -1148,6 +1298,11 @@ impl Notch {
             cal,
             send,
             send_zone: crate::prefs::get().notch_send,
+            tab_order: self.tab_order,
+            dragging_tab: self
+                .tab_press
+                .as_ref()
+                .and_then(|p| p.dragging.then_some(p.tab)),
             tasks: views::TasksView {
                 todos: self.notes.todos(),
                 draft: &self.todo_draft,
@@ -1156,6 +1311,7 @@ impl Notch {
                 todo_scroll: self.todo_scroll,
                 note_scroll: self.note_scroll,
             },
+            notifs,
         };
         views::draw(
             &mut self.paint,
@@ -1529,39 +1685,97 @@ impl Notch {
         if !matches!(self.mode, Mode::Open(_)) {
             return false;
         }
-        if let Some(Action::Seek(sx, sw)) =
-            self.regions.iter().find(|r| r.hit(x, y)).map(|r| r.action)
-        {
-            self.seek_drag = Some((sx, sw, ((x - sx) / sw).clamp(0.0, 1.0)));
-            self.update_progress();
-            self.sync_progress();
-            return true;
+        match self.regions.iter().find(|r| r.hit(x, y)).map(|r| r.action) {
+            Some(Action::Seek(sx, sw)) => {
+                self.seek_drag = Some((sx, sw, ((x - sx) / sw).clamp(0.0, 1.0)));
+                self.update_progress();
+                self.sync_progress();
+                true
+            }
+            Some(Action::Tab(t)) => {
+                self.tab_press = Some(TabPress {
+                    tab: t,
+                    start_x: x,
+                    start_y: y,
+                    dragging: false,
+                });
+                timer(self.hwnd, T_TAB_HOLD, TAB_HOLD_MS);
+                true
+            }
+            _ => false,
         }
-        false
     }
 
-    fn on_drag(&mut self, x: f32) {
+    fn on_drag(&mut self, x: f32, y: f32) {
         if let Some((sx, sw, _)) = self.seek_drag {
             self.seek_drag = Some((sx, sw, ((x - sx) / sw).clamp(0.0, 1.0)));
             self.update_progress();
             self.sync_progress();
+            return;
+        }
+        let Some(tp) = self.tab_press.as_ref() else {
+            return;
+        };
+        if !tp.dragging {
+            if (x - tp.start_x).hypot(y - tp.start_y) > 10.0 * self.dpi {
+                kill(self.hwnd, T_TAB_HOLD);
+                self.tab_press = None;
+            }
+            return;
+        }
+        let tab = tp.tab;
+        let centers = views::tab_slot_centers(&self.paint, self.x0(), &self.tab_order);
+        let cur = self.tab_order.iter().position(|t| *t == tab).unwrap_or(0);
+        let target = state::drag_target_slot(x, cur, &centers);
+        if state::move_tab(&mut self.tab_order, cur, target) {
+            self.render();
         }
     }
 
     fn on_up(&mut self) -> bool {
-        let Some((_, _, fr)) = self.seek_drag.take() else {
-            return false;
-        };
-        if self.dur_ms > 0 {
-            let ms = (self.dur_ms as f32 * fr) as i64;
-            let _ = self.media.commands.send(Command::SeekMs(ms));
-            self.pos_ms = ms;
-            self.pos_at = Instant::now();
+        if let Some((_, _, fr)) = self.seek_drag.take() {
+            if self.dur_ms > 0 {
+                let ms = (self.dur_ms as f32 * fr) as i64;
+                let _ = self.media.commands.send(Command::SeekMs(ms));
+                self.pos_ms = ms;
+                self.pos_at = Instant::now();
+            }
+            self.update_progress();
+            self.sync_progress();
+            self.schedule_lyric();
+            return true;
         }
-        self.update_progress();
-        self.sync_progress();
-        self.schedule_lyric();
-        true
+        if let Some(tp) = self.tab_press.take() {
+            kill(self.hwnd, T_TAB_HOLD);
+            if tp.dragging {
+                self.save_tab_order();
+                self.render();
+                if !self.tracking && matches!(self.mode, Mode::Open(_)) {
+                    timer(self.hwnd, T_LEAVE, motion::LEAVE_GRACE_MS);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_capture_lost(&mut self) {
+        let mut need_render = false;
+        if self.seek_drag.take().is_some() {
+            self.update_progress();
+            self.sync_progress();
+            need_render = true;
+        }
+        if let Some(tp) = self.tab_press.take() {
+            kill(self.hwnd, T_TAB_HOLD);
+            if tp.dragging {
+                self.save_tab_order();
+                need_render = true;
+            }
+        }
+        if need_render {
+            self.render();
+        }
     }
 
     fn load_shelf_icons(&mut self) {
@@ -1746,7 +1960,7 @@ impl Notch {
         }
         self.dispatch(Event::Enter);
         if self.mode == Mode::Peek && crate::prefs::get().notch_hover_open {
-            if self.cursor_on_media_button() {
+            if self.cursor_on_compact_button() {
                 kill(self.hwnd, T_DWELL);
             } else {
                 timer(self.hwnd, T_DWELL, motion::DWELL_MS);
@@ -1755,6 +1969,9 @@ impl Notch {
     }
 
     fn on_hover(&mut self, x: f32, y: f32) {
+        if self.tab_press.as_ref().is_some_and(|p| p.dragging) {
+            return;
+        }
         let hit = self
             .regions
             .iter()
@@ -1789,6 +2006,7 @@ impl Notch {
         self.tracking = false;
         kill(self.hwnd, T_DWELL);
         if self.seek_drag.is_some()
+            || self.tab_press.is_some()
             || self.menu.as_ref().is_some_and(|m| m.is_open())
             || self.editing.is_some()
         {
@@ -1804,11 +2022,16 @@ impl Notch {
         self.update_visibility();
     }
 
-    fn on_media_button(&self, x: f32, y: f32) -> bool {
-        self.look.view == View::Compact(state::Activity::Player)
+    fn on_compact_button(&self, x: f32, y: f32) -> bool {
+        (self.look.view == View::Compact(state::Activity::Player)
             && self.regions.iter().any(|r| {
                 r.hit(x, y) && matches!(r.action, Action::PlayPause | Action::Next | Action::Prev)
-            })
+            }))
+            || (self.look.view == View::Compact(state::Activity::Notif)
+                && self
+                    .regions
+                    .iter()
+                    .any(|r| r.hit(x, y) && matches!(r.action, Action::NotifDismissTop)))
     }
 
     fn cursor_client(&self) -> Option<(f32, f32)> {
@@ -1821,9 +2044,20 @@ impl Notch {
         Some((pt.x as f32, pt.y as f32 - gap))
     }
 
-    fn cursor_on_media_button(&self) -> bool {
+    fn cursor_on_compact_button(&self) -> bool {
         self.cursor_client()
-            .is_some_and(|(x, y)| self.on_media_button(x, y))
+            .is_some_and(|(x, y)| self.on_compact_button(x, y))
+    }
+
+    fn save_tab_order(&self) {
+        let dir = crate::paths::config_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::line("notch", &format!("folder urutan tab gagal dibuat: {e}"));
+            return;
+        }
+        if let Err(e) = std::fs::write(tabs_path(), state::serialize_tab_order(&self.tab_order)) {
+            log::line("notch", &format!("urutan tab gagal disimpan: {e}"));
+        }
     }
 
     fn save_notes(&self) {
@@ -2072,7 +2306,7 @@ impl Notch {
     }
 
     fn on_click(&mut self, x: f32, y: f32) -> bool {
-        if !matches!(self.mode, Mode::Open(_)) && !self.on_media_button(x, y) {
+        if !matches!(self.mode, Mode::Open(_)) && !self.on_compact_button(x, y) {
             kill(self.hwnd, T_DWELL);
             self.dispatch(Event::Click);
             return false;
@@ -2166,11 +2400,49 @@ impl Notch {
                     self.render();
                 }
             }
+            Action::NotifDismiss(i) => {
+                if self.inbox.dismiss_index(i) {
+                    self.clamp_notif_scroll();
+                    self.refresh();
+                }
+            }
+            Action::NotifDismissTop => {
+                if self.inbox.dismiss_latest_unread() {
+                    self.clamp_notif_scroll();
+                    self.refresh();
+                }
+            }
+            Action::NotifClear => {
+                if self.inbox.clear_all() {
+                    self.notif_scroll = 0;
+                    self.refresh();
+                }
+            }
         }
         false
     }
 
     fn on_wheel(&mut self, delta: i16) {
+        if self.mode == Mode::Open(Tab::Notif) {
+            if let Some((_, cy)) = self.cursor_client() {
+                if cy >= self.paint.px(48.0) {
+                    let max = self
+                        .inbox
+                        .items()
+                        .len()
+                        .saturating_sub(views::VISIBLE_NOTIFS);
+                    if max > 0 {
+                        self.notif_scroll = if delta > 0 {
+                            self.notif_scroll.saturating_sub(1)
+                        } else {
+                            (self.notif_scroll + 1).min(max)
+                        };
+                        self.render();
+                    }
+                    return;
+                }
+            }
+        }
         if self.mode == Mode::Open(Tab::Tasks) {
             if let Some((cx, cy)) = self.cursor_client() {
                 if cy >= self.paint.px(48.0) {
@@ -2212,9 +2484,9 @@ impl Notch {
             return;
         }
         if let Mode::Open(cur) = self.mode {
-            let i = Tab::ALL.iter().position(|t| *t == cur).unwrap_or(0) as i32;
-            let n = Tab::ALL.len() as i32;
-            let next = Tab::ALL[(i + if delta > 0 { -1 } else { 1 }).rem_euclid(n) as usize];
+            let i = self.tab_order.iter().position(|t| *t == cur).unwrap_or(0) as i32;
+            let n = self.tab_order.len() as i32;
+            let next = self.tab_order[(i + if delta > 0 { -1 } else { 1 }).rem_euclid(n) as usize];
             self.dispatch(Event::SelectTab(next));
         }
     }
@@ -2292,6 +2564,7 @@ impl Notch {
             || matches!(self.mode, Mode::Open(_) | Mode::Drop)
             || self.grace
             || self.editing.is_some()
+            || self.tab_press.is_some()
     }
 
     fn update_visibility(&mut self) {
@@ -2406,6 +2679,7 @@ impl Notch {
         }
         self.update_visibility();
         self.sync_download_watch();
+        self.sync_notif_watch();
         self.first = true;
         self.refresh();
         log::line(
@@ -2488,14 +2762,40 @@ impl Notch {
         }
         match id {
             T_DWELL => {
-                if self.tracking && !self.cursor_on_media_button() {
+                if self.tracking && !self.cursor_on_compact_button() {
                     self.dispatch(Event::Dwell);
                 }
             }
             T_LEAVE => {
-                if !self.tracking && !self.send_pinned() && self.editing.is_none() {
+                if !self.tracking
+                    && !self.send_pinned()
+                    && self.editing.is_none()
+                    && self.tab_press.is_none()
+                {
                     self.dispatch(Event::Leave);
                 }
+            }
+            T_TAB_HOLD => {
+                let lbtn_down = unsafe {
+                    (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                        windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0 as i32,
+                    ) as u16
+                        & 0x8000)
+                        != 0
+                };
+                if lbtn_down && matches!(self.mode, Mode::Open(_)) {
+                    if let Some(tp) = self.tab_press.as_mut() {
+                        tp.dragging = true;
+                        let _ = self.end_edit(false);
+                        self.hover_act = None;
+                        self.render();
+                    }
+                } else {
+                    self.tab_press = None;
+                }
+            }
+            T_NOTIF_UNCLOAK => {
+                azr_platform::notif::uncloak_hidden();
             }
             T_GHOST => {
                 if let Ok(k) = self.body.ghost.Children() {
@@ -2518,6 +2818,9 @@ impl Notch {
                 if ov != self.overlap {
                     let was_fullscreen = self.overlap.fullscreen;
                     self.overlap = ov;
+                    if ov.fullscreen != was_fullscreen {
+                        azr_platform::notif::set_suppress(!self.off && !ov.fullscreen);
+                    }
                     if was_fullscreen && !ov.fullscreen {
                         self.refresh();
                     }
@@ -2694,7 +2997,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEMOVE => {
             let (x, y) = xy(lp);
             with(hwnd, |d| {
-                d.on_drag(x);
+                d.on_drag(x, y);
                 d.on_move();
                 d.on_hover(x, y);
             });
@@ -2722,6 +3025,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SEND => {
             with(hwnd, |d| d.on_send());
+            LRESULT(0)
+        }
+        WM_NOTIF => {
+            with(hwnd, |d| d.on_notif());
             LRESULT(0)
         }
         WM_DND => {
@@ -2760,17 +3067,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONUP => {
             let (x, y) = xy(lp);
+            let drag_done = with(hwnd, |d| d.on_up()).unwrap_or(false);
+            let focus_edit = if drag_done {
+                false
+            } else {
+                with(hwnd, |d| d.on_click(x, y)).unwrap_or(false)
+            };
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-            if with(hwnd, |d| d.on_up()).unwrap_or(false) {
-                return LRESULT(0);
-            }
-            let focus_edit = with(hwnd, |d| d.on_click(x, y)).unwrap_or(false);
             if focus_edit {
                 azr_platform::wins::focus::force_foreground(hwnd.0 as isize);
                 unsafe {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
                 }
             }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with(hwnd, |d| d.on_capture_lost());
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

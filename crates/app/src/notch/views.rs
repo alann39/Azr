@@ -37,10 +37,14 @@ pub enum Action {
     TodoClearDone,
     NoteFocus,
     NoteClear,
+    NotifDismiss(usize),
+    NotifDismissTop,
+    NotifClear,
 }
 
 pub const VISIBLE_TODOS: usize = 3;
 pub const VISIBLE_NOTE_LINES: usize = 6;
+pub const VISIBLE_NOTIFS: usize = 2;
 pub const NOTE_TEXT_MAX_W_DP: f32 = 206.0;
 
 pub fn tasks_split_x(x0: f32, dpi: f32) -> f32 {
@@ -110,7 +114,21 @@ pub struct Data<'a> {
     pub cal: CalView<'a>,
     pub send: Option<SendView<'a>>,
     pub send_zone: bool,
+    pub tab_order: [Tab; 5],
+    pub dragging_tab: Option<Tab>,
     pub tasks: TasksView<'a>,
+    pub notifs: NotifView<'a>,
+}
+
+pub struct NotifItemView<'a> {
+    pub notif: &'a azr_core::notch::notif::Notif,
+    pub icon: Option<&'a CompositionDrawingSurface>,
+}
+
+pub struct NotifView<'a> {
+    pub items: Vec<NotifItemView<'a>>,
+    pub unread: usize,
+    pub scroll: usize,
 }
 
 pub struct TasksView<'a> {
@@ -219,6 +237,7 @@ pub fn draw(
         View::Compact(Activity::Lyrics) => compact_lyrics(p, c, f, d, live),
         View::Compact(Activity::Shelf) => compact_shelf(p, c, f, d),
         View::Compact(Activity::Download) => compact_download(p, c, f, d),
+        View::Compact(Activity::Notif) => compact_notif(p, c, f, d, regions),
         View::Compact(Activity::Player) => compact_player(p, c, f, d, regions, live),
         View::Open(tab) => {
             header(p, c, f, tab, d, regions);
@@ -229,6 +248,7 @@ pub fn draw(
                 Tab::Shelf => shelf_tab(p, c, f, d, regions),
                 Tab::Timer => timer(p, c, f, d, regions),
                 Tab::Tasks => tasks(p, c, f, d, regions),
+                Tab::Notif => notif_tab(p, c, f, d, regions),
             }
         }
         View::Drop => drop_zones(p, c, f, d, regions),
@@ -1293,6 +1313,21 @@ fn compact_charging(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data) {
     );
 }
 
+fn tab_slot_widths(p: &Painter, order: &[Tab; 5]) -> [f32; 5] {
+    order.map(|t| (p.measure(tr(t.title()), 12.5, 600) + p.px(24.0)).max(p.px(52.0)))
+}
+
+pub fn tab_slot_centers(p: &Painter, x0: f32, order: &[Tab; 5]) -> [f32; 5] {
+    let widths = tab_slot_widths(p, order);
+    let mut sx = x0 + p.px(16.0) + p.px(3.0);
+    let mut centers = [0.0f32; 5];
+    for (i, w) in widths.iter().enumerate() {
+        centers[i] = sx + *w / 2.0;
+        sx += *w;
+    }
+    centers
+}
+
 fn header(
     p: &mut Painter,
     c: &ContainerVisual,
@@ -1302,19 +1337,64 @@ fn header(
     regions: &mut Vec<Region>,
 ) {
     let (cy, bh, pad) = (p.px(25.0), p.px(26.0), p.px(3.0));
-    let widths: Vec<f32> = Tab::ALL
-        .iter()
-        .map(|t| (p.measure(tr(t.title()), 12.5, 600) + p.px(28.0)).max(p.px(60.0)))
-        .collect();
+    let widths = tab_slot_widths(p, &d.tab_order);
     let total: f32 = widths.iter().sum::<f32>() + 2.0 * pad;
     let x = f.x0 + p.px(16.0);
+    let accent = crate::prefs::accent();
+    if d.dragging_tab.is_some() {
+        let b = p.px(1.5);
+        p.rect(
+            c,
+            x - b,
+            cy - bh / 2.0 - b,
+            total + 2.0 * b,
+            bh + 2.0 * b,
+            (bh + 2.0 * b) / 2.0,
+            Color {
+                A: 150,
+                R: accent[0],
+                G: accent[1],
+                B: accent[2],
+            },
+        );
+        p.rect(
+            c,
+            x,
+            cy - bh / 2.0,
+            total,
+            bh,
+            bh / 2.0,
+            Color {
+                A: 230,
+                R: 18,
+                G: 18,
+                B: 22,
+            },
+        );
+    }
     p.rect(c, x, cy - bh / 2.0, total, bh, bh / 2.0, white(26));
     let mut sx = x + pad;
     let th = p.px(12.5) * 1.3;
-    for (t, w) in Tab::ALL.iter().zip(&widths) {
+    for (t, w) in d.tab_order.iter().zip(&widths) {
+        let is_drag = d.dragging_tab == Some(*t);
         let on = *t == cur;
         let n0 = kids(c);
-        if on {
+        if is_drag {
+            p.rect(
+                c,
+                sx,
+                cy - bh / 2.0 + pad,
+                *w,
+                bh - 2.0 * pad,
+                (bh - 2.0 * pad) / 2.0,
+                Color {
+                    A: 245,
+                    R: accent[0],
+                    G: accent[1],
+                    B: accent[2],
+                },
+            );
+        } else if on {
             p.rect(
                 c,
                 sx,
@@ -1332,11 +1412,28 @@ fn header(
             cy - th / 2.0,
             12.5,
             600,
-            if on { INK } else { WHITE },
-            if on { 1.0 } else { 0.78 },
+            if is_drag || !on { WHITE } else { INK },
+            if is_drag || on { 1.0 } else { 0.78 },
             Anchor::Center,
             *w,
         );
+        if *t == Tab::Notif && d.notifs.unread > 0 && !on && !is_drag {
+            let dot = p.px(4.5);
+            p.rect(
+                c,
+                sx + w - p.px(9.5),
+                cy - p.px(7.0),
+                dot,
+                dot,
+                dot / 2.0,
+                Color {
+                    A: 255,
+                    R: accent[0],
+                    G: accent[1],
+                    B: accent[2],
+                },
+            );
+        }
         regions.push(Region {
             x: sx,
             y: cy - bh / 2.0 - pad,
@@ -2473,6 +2570,372 @@ fn note_card(
         bh - p.px(12.0),
         lines.len(),
         VISIBLE_NOTE_LINES,
+        start,
+    );
+}
+
+fn compact_notif(
+    p: &mut Painter,
+    c: &ContainerVisual,
+    f: Frame,
+    d: &Data,
+    regions: &mut Vec<Region>,
+) {
+    let Some(top) = d
+        .notifs
+        .items
+        .iter()
+        .find(|it| it.notif.unread)
+        .or_else(|| d.notifs.items.first())
+    else {
+        return;
+    };
+    let cy = f.h / 2.0;
+    let accent = crate::prefs::accent();
+    let ix = f.x0 + p.px(12.0);
+    let isz = p.px(20.0);
+    match top.icon {
+        Some(s) => {
+            p.image(c, s, ix, cy - isz / 2.0, isz, isz, p.px(6.0));
+        }
+        None => {
+            p.rect(
+                c,
+                ix,
+                cy - isz / 2.0,
+                isz,
+                isz,
+                p.px(6.0),
+                Color {
+                    A: 220,
+                    R: accent[0],
+                    G: accent[1],
+                    B: accent[2],
+                },
+            );
+            p.sym(c, Sym::Bell, ix + isz / 2.0, cy, 11.5, WHITE, 0.96);
+        }
+    }
+
+    let privacy_shift = if d.privacy.0 && d.privacy.1 {
+        25.0
+    } else {
+        18.0
+    };
+    let del_cx = f.x0 + f.w - p.px(privacy_shift);
+    let n0 = kids(c);
+    p.sym(c, Sym::XCircle, del_cx, cy, 13.0, WHITE, 0.58);
+    regions.push(Region {
+        x: del_cx - p.px(13.0),
+        y: 0.0,
+        w: p.px(26.0),
+        h: f.h,
+        action: Action::NotifDismissTop,
+        vis: group_since(c, n0),
+    });
+
+    let mut right_edge = del_cx - p.px(14.0);
+    if d.notifs.unread > 1 {
+        let count_str = d.notifs.unread.min(99).to_string();
+        let bw = (p.measure(&count_str, 10.0, 700) + p.px(10.0)).max(p.px(18.0));
+        let bh = p.px(16.0);
+        let bx = right_edge - bw;
+        p.rect(
+            c,
+            bx,
+            cy - bh / 2.0,
+            bw,
+            bh,
+            bh / 2.0,
+            Color {
+                A: 235,
+                R: accent[0],
+                G: accent[1],
+                B: accent[2],
+            },
+        );
+        let bth = p.px(10.0) * 1.3;
+        p.text(
+            c,
+            &count_str,
+            bx + bw / 2.0,
+            cy - bth / 2.0,
+            10.0,
+            700,
+            WHITE,
+            1.0,
+            Anchor::Center,
+            bw,
+        );
+        right_edge = bx - p.px(8.0);
+    }
+
+    let tx = ix + isz + p.px(9.0);
+    let max_tw = (right_edge - tx).max(p.px(24.0));
+    let headline = if top.notif.title.is_empty() {
+        top.notif.app_name.clone()
+    } else if top.notif.app_name.is_empty() {
+        top.notif.title.clone()
+    } else {
+        format!("{} \u{00B7} {}", top.notif.app_name, top.notif.title)
+    };
+    let shown = p.fit(&headline, 12.0, 600, max_tw);
+    let th = p.px(12.0) * 1.3;
+    p.text(
+        c,
+        &shown,
+        tx,
+        cy - th / 2.0,
+        12.0,
+        600,
+        WHITE,
+        0.96,
+        Anchor::Left,
+        max_tw + p.px(2.0),
+    );
+}
+
+fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: &mut Vec<Region>) {
+    let pad = p.px(14.0);
+    let (top, h) = (p.px(48.0), f.h - p.px(48.0) - pad);
+    let (x0, w) = (f.x0 + pad, f.w - 2.0 * pad);
+    card(p, c, x0, top, w, h);
+
+    let nv = &d.notifs;
+    let accent = crate::prefs::accent();
+    let title = tr("Notifications");
+    let title_w = p.measure(title, 12.0, 600);
+    p.text(
+        c,
+        title,
+        x0 + p.px(14.0),
+        top + p.px(7.0),
+        12.0,
+        600,
+        WHITE,
+        0.95,
+        Anchor::Left,
+        p.px(180.0),
+    );
+    if !nv.items.is_empty() {
+        p.text(
+            c,
+            &format!("{}", nv.items.len()),
+            x0 + p.px(14.0) + title_w + p.px(8.0),
+            top + p.px(8.5),
+            10.5,
+            600,
+            WHITE,
+            0.5,
+            Anchor::Left,
+            p.px(50.0),
+        );
+        let clear = tr("Clear");
+        let cw = p.measure(clear, 11.0, 600) + p.px(4.0);
+        p.text(
+            c,
+            clear,
+            x0 + w - p.px(14.0),
+            top + p.px(8.0),
+            11.0,
+            600,
+            accent,
+            0.95,
+            Anchor::Right,
+            cw + p.px(4.0),
+        );
+        regions.push(Region {
+            x: x0 + w - p.px(14.0) - cw - p.px(6.0),
+            y: top + p.px(2.0),
+            w: cw + p.px(12.0),
+            h: p.px(24.0),
+            action: Action::NotifClear,
+            vis: None,
+        });
+    }
+
+    if nv.items.is_empty() {
+        let cx = x0 + w / 2.0;
+        p.sym(
+            c,
+            Sym::Bell,
+            cx,
+            top + h / 2.0 - p.px(16.0),
+            20.0,
+            WHITE,
+            0.38,
+        );
+        p.text(
+            c,
+            tr("No notifications"),
+            cx,
+            top + h / 2.0 + p.px(2.0),
+            13.0,
+            600,
+            WHITE,
+            0.8,
+            Anchor::Center,
+            w,
+        );
+        p.text(
+            c,
+            tr("New Windows notifications appear here until dismissed."),
+            cx,
+            top + h / 2.0 + p.px(22.0),
+            11.5,
+            400,
+            WHITE,
+            0.5,
+            Anchor::Center,
+            w - p.px(24.0),
+        );
+        return;
+    }
+
+    let max_scroll = nv.items.len().saturating_sub(VISIBLE_NOTIFS);
+    let start = nv.scroll.min(max_scroll);
+    let has_bar = nv.items.len() > VISIBLE_NOTIFS;
+    let list_x = x0 + p.px(10.0);
+    let list_y = top + p.px(32.0);
+    let row_w = w - p.px(20.0) - if has_bar { p.px(8.0) } else { 0.0 };
+    let (row_h, gap) = (p.px(54.0), p.px(4.0));
+    let isz = p.px(28.0);
+
+    for (k_vis, (idx, item)) in nv
+        .items
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_NOTIFS)
+        .enumerate()
+    {
+        let ry = list_y + k_vis as f32 * (row_h + gap);
+        p.rect(c, list_x, ry, row_w, row_h, p.px(12.0), white(12));
+        if item.notif.unread {
+            let dot = p.px(4.5);
+            p.rect(
+                c,
+                list_x + p.px(6.5),
+                ry + row_h / 2.0 - dot / 2.0,
+                dot,
+                dot,
+                dot / 2.0,
+                Color {
+                    A: 255,
+                    R: accent[0],
+                    G: accent[1],
+                    B: accent[2],
+                },
+            );
+        }
+
+        let ix = list_x + p.px(15.0);
+        let iy = ry + (row_h - isz) / 2.0;
+        match item.icon {
+            Some(s) => {
+                p.image(c, s, ix, iy, isz, isz, p.px(7.0));
+            }
+            None => {
+                p.rect(c, ix, iy, isz, isz, p.px(7.0), white(24));
+                p.sym(
+                    c,
+                    Sym::Bell,
+                    ix + isz / 2.0,
+                    iy + isz / 2.0,
+                    14.0,
+                    WHITE,
+                    0.82,
+                );
+            }
+        }
+
+        let del_cx = list_x + row_w - p.px(16.0);
+        let del_cy = ry + row_h / 2.0;
+        let n0 = kids(c);
+        p.sym(c, Sym::XCircle, del_cx, del_cy, 13.0, WHITE, 0.48);
+        regions.push(Region {
+            x: del_cx - p.px(12.0),
+            y: ry,
+            w: p.px(24.0),
+            h: row_h,
+            action: Action::NotifDismiss(idx),
+            vis: group_since(c, n0),
+        });
+
+        let tx = ix + isz + p.px(10.0);
+        let max_tw = (del_cx - p.px(14.0)) - tx;
+        let time_w = if item.notif.time_label.is_empty() {
+            0.0
+        } else {
+            p.text(
+                c,
+                &item.notif.time_label,
+                tx + max_tw,
+                ry + p.px(5.5),
+                10.0,
+                500,
+                WHITE,
+                0.45,
+                Anchor::Right,
+                p.px(52.0),
+            );
+            p.measure(&item.notif.time_label, 10.0, 500) + p.px(8.0)
+        };
+        let app_max_w = (max_tw - time_w).max(p.px(40.0));
+        let app_shown = p.fit(&item.notif.app_name, 10.5, 600, app_max_w);
+        p.text(
+            c,
+            &app_shown,
+            tx,
+            ry + p.px(5.0),
+            10.5,
+            600,
+            WHITE,
+            0.58,
+            Anchor::Left,
+            app_max_w + p.px(2.0),
+        );
+
+        let title_shown = p.fit(&item.notif.title, 12.0, 600, max_tw);
+        p.text(
+            c,
+            &title_shown,
+            tx,
+            ry + p.px(19.5),
+            12.0,
+            600,
+            WHITE,
+            0.96,
+            Anchor::Left,
+            max_tw + p.px(2.0),
+        );
+
+        if !item.notif.body.is_empty() {
+            let body_shown = p.fit(&item.notif.body, 11.0, 400, max_tw);
+            p.text(
+                c,
+                &body_shown,
+                tx,
+                ry + p.px(35.0),
+                11.0,
+                400,
+                WHITE,
+                0.66,
+                Anchor::Left,
+                max_tw + p.px(2.0),
+            );
+        }
+    }
+
+    scrollbar(
+        p,
+        c,
+        x0 + w - p.px(10.0),
+        list_y + p.px(2.0),
+        p.px(2.5),
+        VISIBLE_NOTIFS as f32 * row_h + (VISIBLE_NOTIFS - 1) as f32 * gap - p.px(4.0),
+        nv.items.len(),
+        VISIBLE_NOTIFS,
         start,
     );
 }

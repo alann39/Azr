@@ -605,6 +605,13 @@ const VI: &[(&str, &str)] = &[
     ("Write a note\u{2026}", "Viết ghi chú nhanh\u{2026}"),
     ("Enter to add", "Enter để thêm"),
     ("Esc to finish", "Esc để xong"),
+    ("Notif", "Thông báo"),
+    ("Notifications", "Thông báo"),
+    ("No notifications", "Chưa có thông báo"),
+    (
+        "New Windows notifications appear here until dismissed.",
+        "Thông báo Windows mới hiện tại đây cho đến khi bạn xóa.",
+    ),
 ];
 pub fn is_known(src: &str) -> bool {
     VI.iter().any(|(k, _)| *k == src)

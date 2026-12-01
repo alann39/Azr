@@ -4,6 +4,7 @@ pub mod json;
 pub mod lrclib;
 pub mod lyrics;
 pub mod notes;
+pub mod notif;
 pub mod send;
 pub mod shade;
 pub mod shelf;

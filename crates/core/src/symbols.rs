@@ -47,6 +47,7 @@ pub enum Sym {
     ArrowDown,
     Check,
     ArrowUp,
+    Bell,
 }
 
 pub fn for_command(id: usize) -> Option<Sym> {
@@ -441,6 +442,15 @@ fn shape(sym: Sym, p: P) -> bool {
             let card_a = rrect(p, (0.11, 0.5), (0.055, 0.19), 0.04) <= 0.0;
             panel || card_a
         }
+        Sym::Bell => {
+            let knob = circle(p, (0.5, 0.14), 0.055) <= 0.0;
+            let dome = circle(p, (0.5, 0.42), 0.24) <= 0.0 && p.1 <= 0.44;
+            let body =
+                poly(p, &[(0.26, 0.42), (0.74, 0.42), (0.83, 0.72), (0.17, 0.72)]) - 0.03 <= 0.0;
+            let rim = rrect(p, (0.5, 0.73), (0.35, 0.055), 0.055) <= 0.0;
+            let clapper = circle(p, (0.5, 0.85), 0.085) <= 0.0 && p.1 >= 0.79;
+            knob || dome || body || rim || clapper
+        }
     }
 }
 
@@ -531,6 +541,7 @@ mod tests {
             Sym::ArrowDown,
             Sym::Check,
             Sym::ArrowUp,
+            Sym::Bell,
         ] {
             let b = render(s, 40, [255, 255, 255]);
             let filled = b.chunks_exact(4).filter(|p| p[3] > 128).count();
