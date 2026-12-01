@@ -1,7 +1,7 @@
+use azr_core::lru::LruMap;
 use azr_core::symbols::{self, Sym};
 use azr_platform::text::{self, Style};
 use azr_ui::gfx::Gfx;
-use std::collections::HashMap;
 use windows::UI::Color;
 use windows::UI::Composition::{
     CompositionClip, CompositionDrawingSurface, CompositionStretch, Compositor, ContainerVisual,
@@ -22,7 +22,7 @@ pub struct Painter {
     pub comp: Compositor,
     pub gfx: Gfx,
     pub dpi: f32,
-    cache: HashMap<String, (CompositionDrawingSurface, i32, i32)>,
+    cache: LruMap<String, (CompositionDrawingSurface, i32, i32)>,
 }
 
 pub fn clip(comp: &Compositor, w: f32, h: f32, r: f32) -> windows_core::Result<CompositionClip> {
@@ -51,19 +51,13 @@ impl Painter {
             comp,
             gfx,
             dpi,
-            cache: HashMap::new(),
+            cache: LruMap::new(320),
         }
     }
 
     pub fn reset(&mut self, dpi: f32) {
         self.dpi = dpi;
         self.cache.clear();
-    }
-
-    fn trim(&mut self) {
-        if self.cache.len() > 160 {
-            self.cache.clear();
-        }
     }
 
     pub fn px(&self, dp: f32) -> f32 {
@@ -162,7 +156,6 @@ impl Painter {
                 else {
                     return (0.0, None);
                 };
-                self.trim();
                 let v = (sf, bmp.w as i32, bmp.h as i32);
                 self.cache.insert(key, v.clone());
                 v
@@ -213,7 +206,6 @@ impl Painter {
                 }
                 azr_core::notch::typeset::box_blur(&mut out, w, h, r);
                 let sf = self.gfx.surface_from_bgra(w as u32, h as u32, &out).ok()?;
-                self.trim();
                 let v = (sf, w as i32, h as i32);
                 self.cache.insert(key, v.clone());
                 v
@@ -254,7 +246,6 @@ impl Painter {
                 let Ok(sf) = self.gfx.surface_from_bgra(cw, ch, &cd) else {
                     return;
                 };
-                self.trim();
                 let v = (sf, cw as i32, ch as i32);
                 self.cache.insert(key, v.clone());
                 v
@@ -293,7 +284,6 @@ impl Painter {
             None => {
                 let data = azr_core::notch::download::arc_bitmap(n, rp, wp, from, to, rgb, alpha);
                 let sf = self.gfx.surface_from_bgra(n, n, &data).ok()?;
-                self.trim();
                 self.cache.insert(key, (sf.clone(), n as i32, n as i32));
                 sf
             }
@@ -384,7 +374,6 @@ impl Painter {
                 let Ok(s) = self.gfx.surface_from_bgra(bw, bh, &data) else {
                     return 0.0;
                 };
-                self.trim();
                 let v = (s, bw as i32, bh as i32);
                 self.cache.insert(key, v.clone());
                 v

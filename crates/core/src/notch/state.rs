@@ -101,6 +101,81 @@ pub fn drag_target_slot(x: f32, cur: usize, centers: &[f32]) -> usize {
     target
 }
 
+/// Accumulates sub-detent wheel deltas (touchpad) and applies optional cooldown between steps.
+#[derive(Clone, Debug)]
+pub struct WheelStep {
+    accum: i32,
+    last_event_ms: Option<i64>,
+    last_step_ms: Option<i64>,
+    threshold: i32,
+    cooldown_ms: i64,
+    reset_idle_ms: i64,
+}
+
+impl WheelStep {
+    pub fn tab() -> Self {
+        Self {
+            accum: 0,
+            last_event_ms: None,
+            last_step_ms: None,
+            threshold: 120,
+            cooldown_ms: 180,
+            reset_idle_ms: 220,
+        }
+    }
+
+    pub fn list() -> Self {
+        Self {
+            accum: 0,
+            last_event_ms: None,
+            last_step_ms: None,
+            threshold: 90,
+            cooldown_ms: 0,
+            reset_idle_ms: 200,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.accum = 0;
+    }
+
+    pub fn feed(&mut self, delta: i16, now_ms: i64) -> i32 {
+        let d = delta as i32;
+        if d == 0 {
+            return 0;
+        }
+        if self
+            .last_event_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) > self.reset_idle_ms)
+            || (self.accum != 0 && self.accum.signum() != d.signum())
+        {
+            self.accum = 0;
+        }
+        self.last_event_ms = Some(now_ms);
+        if self.cooldown_ms > 0
+            && self
+                .last_step_ms
+                .is_some_and(|prev| now_ms.saturating_sub(prev) < self.cooldown_ms)
+        {
+            return 0;
+        }
+        self.accum += d;
+        if self.accum.abs() < self.threshold {
+            return 0;
+        }
+        self.last_step_ms = Some(now_ms);
+        if self.cooldown_ms > 0 {
+            let dir = if self.accum > 0 { -1 } else { 1 };
+            self.accum = 0;
+            dir
+        } else {
+            let steps = self.accum / self.threshold;
+            self.accum %= self.threshold;
+            -steps
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenOn {
     Hover,
@@ -314,6 +389,16 @@ pub mod motion {
     pub const LYRIC_SWAP_MS: u32 = 220;
     pub const LYRIC_RISE_DP: f32 = 8.0;
     pub const LEAVE_GRACE_MS: u32 = 260;
+    pub const TAB_SLIDE_DP: f32 = 24.0;
+    pub const TAB_SLIDE_MS: u32 = 200;
+    pub const TAB_FADE_MS: u32 = 155;
+    pub const TAB_FADE_DELAY_MS: u32 = 15;
+    pub const PILL_RATIO: f32 = 0.84;
+    pub const PILL_PERIOD_MS: u32 = 135;
+    pub const DRAG_SETTLE_RATIO: f32 = 0.82;
+    pub const DRAG_SETTLE_PERIOD_MS: u32 = 135;
+    pub const SCROLL_RATIO: f32 = 0.92;
+    pub const SCROLL_PERIOD_MS: u32 = 140;
 }
 
 #[cfg(test)]
@@ -631,5 +716,32 @@ mod tests {
         let (b1, y1, o1) = shadow(look(Mode::Open(Tab::Play), None));
         assert!(o0 < 0.3 && o1 > o0);
         assert_eq!((b0, y0), (b1, y1));
+    }
+
+    #[test]
+    fn wheel_step_debounces_tabs_and_accumulates_list_deltas() {
+        let mut tw = WheelStep::tab();
+        assert_eq!(tw.feed(120, 0), -1);
+        assert_eq!(tw.feed(-120, 40), 0);
+
+        let mut tp = WheelStep::tab();
+        assert_eq!(tp.feed(-30, 0), 0);
+        assert_eq!(tp.feed(-30, 15), 0);
+        assert_eq!(tp.feed(-30, 30), 0);
+        assert_eq!(tp.feed(-30, 45), 1);
+        assert_eq!(tp.feed(-60, 100), 0);
+        assert_eq!(tp.feed(-120, 225), 1);
+
+        assert_eq!(tp.feed(60, 500), 0);
+        assert_eq!(tp.feed(-60, 520), 0);
+        assert_eq!(tp.feed(-60, 540), 1);
+        assert_eq!(tp.feed(60, 800), 0);
+        assert_eq!(tp.feed(60, 1050), 0);
+        assert_eq!(tp.feed(60, 1070), -1);
+
+        let mut lw = WheelStep::list();
+        assert_eq!(lw.feed(-45, 0), 0);
+        assert_eq!(lw.feed(-45, 20), 1);
+        assert_eq!(lw.feed(180, 40), -2);
     }
 }

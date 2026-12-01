@@ -2,6 +2,7 @@ mod body;
 pub(crate) mod draw;
 mod drop;
 mod ears;
+mod header;
 mod shadow;
 mod views;
 
@@ -9,6 +10,7 @@ use crate::dock::menu::{Item as MItem, Menu, MENU_CLOSE, MENU_PICK};
 use crate::strip::Strip;
 use azr_core::island::calendar;
 use azr_core::island::timer::{Phase, Timer};
+use azr_core::lru::LruMap;
 use azr_core::notch::glance;
 use azr_core::notch::state::{self, motion, Event, Live, Look, Mode, OpenOn, Size, Tab, View};
 use azr_core::visibility::policy::{should_hide, Inputs, Mode as Vis};
@@ -55,6 +57,7 @@ const WM_DOWNLOAD: u32 = WM_APP + 21;
 const WM_AGENDA: u32 = WM_APP + 23;
 const WM_SEND: u32 = WM_APP + 24;
 const WM_NOTIF: u32 = WM_APP + 25;
+const WM_ICONS: u32 = WM_APP + 26;
 
 const T_DWELL: usize = 1;
 const T_LEAVE: usize = 2;
@@ -80,6 +83,7 @@ const T_TESTSEND: usize = 21;
 const T_TAB_HOLD: usize = 22;
 const T_NOTIF_UNCLOAK: usize = 23;
 const T_TESTOPEN: usize = 24;
+const T_NOTES_SAVE: usize = 25;
 const TAB_HOLD_MS: u32 = 1000;
 const SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
@@ -259,6 +263,8 @@ struct TabPress {
     tab: Tab,
     start_x: f32,
     start_y: f32,
+    grab_dx: f32,
+    drag_x: f32,
     dragging: bool,
 }
 
@@ -267,6 +273,7 @@ pub struct Notch {
     paint: Painter,
     _surface: Surface,
     body: Body,
+    header_vis: Option<header::HeaderVis>,
     shadow: Option<Shadow>,
     dpi: f32,
     win: (i32, i32),
@@ -313,8 +320,10 @@ pub struct Notch {
     lyr_track: String,
     lyr_idx: Option<usize>,
 
+    icon_worker: azr_platform::icons::BatchWorker,
     shelf: azr_core::notch::shelf::Shelf,
-    shelf_icons: std::collections::HashMap<String, CompositionDrawingSurface>,
+    shelf_icons: LruMap<String, CompositionDrawingSurface>,
+    shelf_icons_pending: std::collections::HashSet<String>,
     dnd: drop::Shared,
     _drop_target: Option<windows::Win32::System::Ole::IDropTarget>,
     drop_zone: Option<usize>,
@@ -325,14 +334,16 @@ pub struct Notch {
     dl_watch: Option<azr_platform::dlwatch::Watch>,
     dl: Option<azr_core::notch::download::Download>,
     dl_done: Option<azr_core::notch::download::Download>,
-    dl_icons: std::collections::HashMap<String, Option<CompositionDrawingSurface>>,
+    dl_icons: LruMap<String, Option<CompositionDrawingSurface>>,
+    dl_icons_pending: std::collections::HashSet<String>,
     cal_sel: i32,
     agenda: Option<azr_platform::agenda::Agenda>,
     cal_events: Option<(views::Date, Option<Vec<azr_platform::agenda::Event>>)>,
     send: Option<SendSess>,
     send_err: bool,
     media_app: String,
-    app_icons: std::collections::HashMap<String, Option<CompositionDrawingSurface>>,
+    app_icons: LruMap<String, Option<CompositionDrawingSurface>>,
+    app_icons_pending: std::collections::HashSet<String>,
     vis: Vis,
     reserved: bool,
     off: bool,
@@ -346,6 +357,7 @@ pub struct Notch {
     glass_override: Option<Tier>,
 
     notes: azr_core::notch::notes::Workspace,
+    notes_dirty: bool,
     todo_draft: String,
     editing: Option<views::EditTarget>,
     prev_fg: isize,
@@ -354,9 +366,12 @@ pub struct Notch {
     pending_surrogate: Option<u16>,
     tab_order: [Tab; 5],
     tab_press: Option<TabPress>,
+    tab_wheel: state::WheelStep,
+    list_wheel: state::WheelStep,
     notif_watch: Option<azr_platform::notif::Watch>,
     inbox: azr_core::notch::notif::Inbox,
     notif_scroll: usize,
+    last_compact_notif_id: Option<i64>,
 }
 
 impl Notch {
@@ -418,6 +433,7 @@ impl Notch {
                 paint: Painter::new(comp, gfx, dpi),
                 _surface: surface,
                 body,
+                header_vis: None,
                 shadow,
                 dpi,
                 win,
@@ -484,8 +500,13 @@ impl Notch {
                 lyr_key: String::new(),
                 lyr_track: String::new(),
                 lyr_idx: None,
+                icon_worker: {
+                    let hw = hwnd.0 as isize;
+                    azr_platform::icons::spawn_batch_worker(move || post(hw, WM_ICONS))
+                },
                 shelf: azr_core::notch::shelf::Shelf::new(24),
-                shelf_icons: std::collections::HashMap::new(),
+                shelf_icons: LruMap::new(64),
+                shelf_icons_pending: Default::default(),
                 dnd: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
                 _drop_target: None,
                 drop_zone: None,
@@ -496,14 +517,16 @@ impl Notch {
                 dl_watch: None,
                 dl: None,
                 dl_done: None,
-                dl_icons: std::collections::HashMap::new(),
+                dl_icons: LruMap::new(32),
+                dl_icons_pending: Default::default(),
                 cal_sel: 0,
                 agenda: None,
                 send: None,
                 send_err: false,
                 cal_events: None,
                 media_app: String::new(),
-                app_icons: std::collections::HashMap::new(),
+                app_icons: LruMap::new(96),
+                app_icons_pending: Default::default(),
                 vis: opts.mode,
                 reserved: false,
                 off: !crate::prefs::get().notch_enabled,
@@ -516,6 +539,7 @@ impl Notch {
                 tier,
                 glass_override: opts.glass,
                 notes: load_notes(),
+                notes_dirty: false,
                 todo_draft: String::new(),
                 editing: None,
                 prev_fg: 0,
@@ -524,10 +548,21 @@ impl Notch {
                 pending_surrogate: None,
                 tab_order: load_tab_order(),
                 tab_press: None,
+                tab_wheel: state::WheelStep::tab(),
+                list_wheel: state::WheelStep::list(),
                 notif_watch: None,
                 inbox: Default::default(),
                 notif_scroll: 0,
+                last_compact_notif_id: None,
             });
+            if let Some(sh) = n.shadow.as_mut() {
+                sh.prewarm(
+                    &n.paint.gfx,
+                    dpi,
+                    crate::prefs::round(crate::prefs::Role::Notch),
+                    island_gap(dpi) > 0.0,
+                );
+            }
             n.refresh();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(n) as isize);
             NOTCH_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -756,22 +791,142 @@ impl Notch {
     }
 
     fn ensure_app_icon_for(&mut self, id: &str) {
-        if id.is_empty() || self.app_icons.contains_key(id) {
+        if id.is_empty() || self.app_icons.contains_key(id) || self.app_icons_pending.contains(id) {
             return;
         }
-        if self.app_icons.len() >= 64 {
-            self.app_icons.clear();
-        }
+        self.app_icons_pending.insert(id.to_string());
         let px = (48.0 * self.dpi).round() as i32;
-        let bmp = azr_platform::icons::load(&format!("shell:AppsFolder\\{id}"), px).or_else(|| {
-            id.to_ascii_lowercase()
-                .ends_with(".exe")
-                .then(|| azr_platform::wins::enumerate::exe_path_of_running(id))
-                .flatten()
-                .and_then(|p| azr_platform::icons::load(&p, px))
-        });
-        let s = bmp.and_then(|b| self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra).ok());
-        self.app_icons.insert(id.to_string(), s);
+        let _ = self
+            .icon_worker
+            .requests
+            .send(azr_platform::icons::Request::App {
+                id: id.to_string(),
+                px,
+            });
+    }
+
+    fn on_icons(&mut self) {
+        use azr_platform::icons::Reply;
+        let mut relevant = false;
+        while let Ok(reply) = self.icon_worker.results.try_recv() {
+            match reply {
+                Reply::App { id, bmp } => {
+                    self.app_icons_pending.remove(&id);
+                    let surf =
+                        bmp.and_then(|b| self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra).ok());
+                    self.app_icons.insert(id.clone(), surf);
+                    relevant |= (self.has_media && self.art.is_none() && self.media_app == id)
+                        || self.look.view == View::Compact(state::Activity::Notif)
+                        || self.mode == Mode::Open(Tab::Notif);
+                }
+                Reply::Shelf { path, bmp } => {
+                    self.shelf_icons_pending.remove(&path);
+                    if let Some(b) = bmp {
+                        if let Ok(s) = self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra) {
+                            self.shelf_icons.insert(path, s);
+                            relevant |= self.mode == Mode::Open(Tab::Shelf);
+                        }
+                    }
+                }
+                Reply::Path { key, bmp } => {
+                    self.dl_icons_pending.remove(&key);
+                    let surf =
+                        bmp.and_then(|b| self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra).ok());
+                    self.dl_icons.insert(key, surf);
+                    relevant |= self.look.view == View::Compact(state::Activity::Download);
+                }
+            }
+        }
+        if relevant {
+            self.render();
+        }
+    }
+
+    fn top_compact_notif_id(&self) -> Option<i64> {
+        self.inbox
+            .latest_unread()
+            .or_else(|| self.inbox.items().first())
+            .map(|n| n.id)
+    }
+
+    fn cross_slide_compact_notif(&mut self) {
+        let animate = crate::prefs::get().anim;
+        if !animate {
+            self.render();
+            return;
+        }
+        self.retire_content(130, false);
+        let rise = 8.0 * self.dpi;
+        if let Ok(g) = self.body.ghost.cast::<CompositionObject>() {
+            let _ = keyframes(&self.paint.comp, &g, "Offset.Y", 0.0, -rise, 150, 0);
+        }
+        self.render();
+        if let Ok(c) = self.body.content.cast::<CompositionObject>() {
+            let comp = &self.paint.comp;
+            let _ = self.body.content.SetScale(Vector3 {
+                X: 1.0,
+                Y: 1.0,
+                Z: 1.0,
+            });
+            let _ = self.body.content.SetOffset(Vector3 {
+                X: 0.0,
+                Y: 0.0,
+                Z: 0.0,
+            });
+            let _ = keyframes(comp, &c, "Opacity", 0.0, 1.0, 160, 20);
+            let _ = keyframes(comp, &c, "Offset.Y", rise, 0.0, 200, 0);
+        }
+    }
+
+    fn animate_scroll_spring(
+        &self,
+        sc: &Option<windows::UI::Composition::ContainerVisual>,
+        thumb: &Option<windows::UI::Composition::SpriteVisual>,
+        old_thumb_y: Option<f32>,
+        new_thumb_y: Option<f32>,
+        start_dy: f32,
+    ) {
+        if !crate::prefs::get().anim || start_dy.abs() < 0.5 {
+            return;
+        }
+        if let Some(sc) = sc {
+            let _ = sc.SetOffset(Vector3 {
+                X: 0.0,
+                Y: start_dy,
+                Z: 0.0,
+            });
+            if let Ok(o) = sc.cast::<CompositionObject>() {
+                spring(
+                    &self.paint.comp,
+                    &o,
+                    "Offset.Y",
+                    0.0,
+                    motion::SCROLL_RATIO,
+                    motion::SCROLL_PERIOD_MS,
+                );
+            }
+        }
+        if let (Some(t), Some(old_y), Some(new_y)) = (thumb, old_thumb_y, new_thumb_y) {
+            if (old_y - new_y).abs() > 0.5 {
+                if let Ok(pos) = t.Offset() {
+                    let _ = t.SetOffset(Vector3 {
+                        X: pos.X,
+                        Y: old_y,
+                        Z: 0.0,
+                    });
+                    if let Ok(o) = t.cast::<CompositionObject>() {
+                        spring(
+                            &self.paint.comp,
+                            &o,
+                            "Offset.Y",
+                            new_y,
+                            motion::SCROLL_RATIO,
+                            motion::SCROLL_PERIOD_MS,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn sync_notif_watch(&mut self) {
@@ -803,6 +958,7 @@ impl Notch {
         } else {
             return;
         }
+        let prev_top_id = self.top_compact_notif_id();
         let mut changed = false;
         let mut new_unread = 0usize;
         for b in batches {
@@ -829,6 +985,41 @@ impl Notch {
         }
         if changed {
             self.clamp_notif_scroll();
+            let look = state::look(self.mode, state::activity(&self.live()));
+            let new_top_id = self.top_compact_notif_id();
+            if look == self.look && !self.first && !self.overlap.fullscreen {
+                if look.view == View::Compact(state::Activity::Notif)
+                    && new_top_id != prev_top_id
+                    && new_top_id.is_some()
+                {
+                    self.cross_slide_compact_notif();
+                    return;
+                }
+                if look.view == View::Open(Tab::Notif) && new_unread > 0 && crate::prefs::get().anim
+                {
+                    self.render();
+                    if let Some(sc) = &self.live_vis.notif_scroll {
+                        let drop_dy = -14.0 * self.dpi;
+                        let _ = sc.SetOffset(Vector3 {
+                            X: 0.0,
+                            Y: drop_dy,
+                            Z: 0.0,
+                        });
+                        if let Ok(o) = sc.cast::<CompositionObject>() {
+                            spring(
+                                &self.paint.comp,
+                                &o,
+                                "Offset.Y",
+                                0.0,
+                                motion::SCROLL_RATIO,
+                                motion::SCROLL_PERIOD_MS,
+                            );
+                            let _ = keyframes(&self.paint.comp, &o, "Opacity", 0.65, 1.0, 160, 0);
+                        }
+                    }
+                    return;
+                }
+            }
             self.refresh();
         }
     }
@@ -870,11 +1061,20 @@ impl Notch {
                 .or(self.dl_done.as_ref())
                 .map(|d| d.app.clone())
                 .unwrap_or_default();
-            if !app.is_empty() && !self.dl_icons.contains_key(&app) {
+            if !app.is_empty()
+                && !self.dl_icons.contains_key(&app)
+                && !self.dl_icons_pending.contains(&app)
+            {
+                self.dl_icons_pending.insert(app.clone());
                 let px = (44.0 * self.dpi).round() as i32;
-                let s = azr_platform::icons::load(&app, px)
-                    .and_then(|b| self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra).ok());
-                self.dl_icons.insert(app, s);
+                let _ = self
+                    .icon_worker
+                    .requests
+                    .send(azr_platform::icons::Request::Path {
+                        key: app.clone(),
+                        path: app,
+                        px,
+                    });
             }
             self.refresh();
         }
@@ -883,7 +1083,7 @@ impl Notch {
     fn download_view<'a>(
         dl: &'a Option<azr_core::notch::download::Download>,
         dl_done: &'a Option<azr_core::notch::download::Download>,
-        icons: &'a std::collections::HashMap<String, Option<CompositionDrawingSurface>>,
+        icons: &'a LruMap<String, Option<CompositionDrawingSurface>>,
         send: Option<(f32, bool)>,
     ) -> Option<views::DownloadView<'a>> {
         let (d, done) = match (dl, dl_done) {
@@ -902,7 +1102,7 @@ impl Notch {
             }
         };
         Some(views::DownloadView {
-            icon: icons.get(&d.app).and_then(|s| s.as_ref()),
+            icon: icons.peek(&d.app).and_then(|s| s.as_ref()),
             label: azr_core::notch::download::label(d),
             frac: d.percent.map(|p| p / 100.0),
             done,
@@ -952,7 +1152,7 @@ impl Notch {
             self.render();
             return;
         }
-        self.retire_content(120);
+        self.retire_content(120, false);
         let rise = 6.0 * self.dpi;
         if let Ok(g) = self.body.ghost.cast::<CompositionObject>() {
             let _ = keyframes(&self.paint.comp, &g, "Offset.Y", 0.0, -rise, 160, 0);
@@ -1027,6 +1227,8 @@ impl Notch {
             self.cal_sel = 0;
             kill(self.hwnd, T_TAB_HOLD);
             self.tab_press = None;
+            self.tab_wheel.reset();
+            self.list_wheel.reset();
         }
         if new.view == View::Open(Tab::Notif) {
             self.inbox.mark_all_read();
@@ -1035,46 +1237,109 @@ impl Notch {
         if new.view != View::Open(Tab::Tasks) {
             let _ = self.end_edit(false);
         }
+        let is_open = |v: View| matches!(v, View::Open(_));
+        let big = |v: View| matches!(v, View::Open(_) | View::Drop);
+        let tab_dir: Option<f32> = match (old.view, new.view) {
+            (View::Open(a), View::Open(b)) if a != b && !first => {
+                let ia = self.tab_order.iter().position(|t| *t == a).unwrap_or(0) as isize;
+                let ib = self.tab_order.iter().position(|t| *t == b).unwrap_or(0) as isize;
+                Some(if ib >= ia { 1.0 } else { -1.0 })
+            }
+            _ => None,
+        };
+        let opening = big(new.view) && !big(old.view);
+        let closing = big(old.view) && !big(new.view);
         let animate = crate::prefs::get().anim;
         let springy = (!first && animate).then(|| Self::springs(old, new));
         if !animate {
-            if let Ok(c) = self.body.content.cast::<CompositionObject>() {
-                for prop in ["Opacity", "Scale.X", "Scale.Y", "Offset.Y"] {
-                    let _ = c.StopAnimation(&HSTRING::from(prop));
+            for container in [&self.body.content, &self.body.header] {
+                if let Ok(c) = container.cast::<CompositionObject>() {
+                    for prop in ["Opacity", "Scale.X", "Scale.Y", "Offset.X", "Offset.Y"] {
+                        let _ = c.StopAnimation(&HSTRING::from(prop));
+                    }
+                }
+                let _ = container.SetOpacity(1.0);
+                let _ = container.SetScale(Vector3 {
+                    X: 1.0,
+                    Y: 1.0,
+                    Z: 1.0,
+                });
+                let _ = container.SetOffset(Vector3 {
+                    X: 0.0,
+                    Y: 0.0,
+                    Z: 0.0,
+                });
+            }
+            if !is_open(new.view) {
+                self.header_vis = None;
+                if let Ok(kids) = self.body.header.Children() {
+                    let _ = kids.RemoveAll();
                 }
             }
-            let _ = self.body.content.SetOpacity(1.0);
-            let _ = self.body.content.SetScale(Vector3 {
-                X: 1.0,
-                Y: 1.0,
-                Z: 1.0,
-            });
-            let _ = self.body.content.SetOffset(Vector3 {
-                X: 0.0,
-                Y: 0.0,
-                Z: 0.0,
-            });
             if let Ok(kids) = self.body.ghost.Children() {
                 let _ = kids.RemoveAll();
             }
         }
         if view_changed && !first && animate {
-            let closing = matches!(old.view, View::Open(_) | View::Drop)
-                && !matches!(new.view, View::Open(_) | View::Drop);
-            self.retire_content(if closing {
-                motion::CLOSE_FADE_MS
+            if let Some(dir) = tab_dir {
+                self.retire_content(motion::TAB_FADE_MS, false);
+                if let Ok(g) = self.body.ghost.cast::<CompositionObject>() {
+                    let _ = keyframes(
+                        &self.paint.comp,
+                        &g,
+                        "Offset.X",
+                        0.0,
+                        -dir * motion::TAB_SLIDE_DP * self.dpi,
+                        motion::TAB_SLIDE_MS,
+                        0,
+                    );
+                }
+                if let Ok(hc) = self.body.header.cast::<CompositionObject>() {
+                    for prop in ["Opacity", "Scale.X", "Scale.Y", "Offset.X", "Offset.Y"] {
+                        let _ = hc.StopAnimation(&HSTRING::from(prop));
+                    }
+                }
+                let _ = self.body.header.SetOpacity(1.0);
+                let _ = self.body.header.SetScale(Vector3 {
+                    X: 1.0,
+                    Y: 1.0,
+                    Z: 1.0,
+                });
+                let _ = self.body.header.SetOffset(Vector3 {
+                    X: 0.0,
+                    Y: 0.0,
+                    Z: 0.0,
+                });
             } else {
-                motion::SWAP_FADE_MS
-            });
+                self.header_vis = None;
+                self.retire_content(
+                    if closing {
+                        motion::CLOSE_FADE_MS
+                    } else {
+                        motion::SWAP_FADE_MS
+                    },
+                    true,
+                );
+                if !closing && new.view == View::Compact(state::Activity::Notif) {
+                    if let Ok(g) = self.body.ghost.cast::<CompositionObject>() {
+                        let _ = keyframes(
+                            &self.paint.comp,
+                            &g,
+                            "Offset.Y",
+                            0.0,
+                            -4.0 * self.dpi,
+                            motion::SWAP_FADE_MS,
+                            0,
+                        );
+                    }
+                }
+            }
         }
         self.apply_size(springy);
         self.render();
         self.sync_glance();
         if view_changed && !first && animate {
-            self.intro(
-                matches!(new.view, View::Open(_) | View::Drop)
-                    && !matches!(old.view, View::Open(_) | View::Drop),
-            );
+            self.intro(opening, tab_dir, new.view);
         }
     }
 
@@ -1117,7 +1382,7 @@ impl Notch {
     fn set_region(&self, r: (f32, f32, f32, f32)) {
         unsafe {
             let rgn = CreateRectRgn(r.0 as i32, r.1 as i32, r.2.ceil() as i32, r.3.ceil() as i32);
-            SetWindowRgn(self.hwnd, Some(rgn), true);
+            SetWindowRgn(self.hwnd, Some(rgn), false);
         }
     }
 
@@ -1191,7 +1456,7 @@ impl Notch {
                 .iter()
                 .map(|n| views::NotifItemView {
                     notif: n,
-                    icon: self.app_icons.get(&n.app_id).and_then(|s| s.as_ref()),
+                    icon: self.app_icons.peek(&n.app_id).and_then(|s| s.as_ref()),
                 })
                 .collect(),
             unread: self.inbox.unread_count(),
@@ -1252,7 +1517,9 @@ impl Notch {
             None => None,
         };
         let app_icon = if self.art.is_none() {
-            self.app_icons.get(&self.media_app).and_then(|s| s.as_ref())
+            self.app_icons
+                .peek(&self.media_app)
+                .and_then(|s| s.as_ref())
         } else {
             None
         };
@@ -1278,7 +1545,7 @@ impl Notch {
             .shelf
             .items()
             .iter()
-            .map(|i| (i.name(), self.shelf_icons.get(&i.path)))
+            .map(|i| (i.name(), self.shelf_icons.peek(&i.path)))
             .collect();
         let drop_count = if self.mode == Mode::Drop {
             self.dnd.borrow().len()
@@ -1302,11 +1569,6 @@ impl Notch {
             cal,
             send,
             send_zone: crate::prefs::get().notch_send,
-            tab_order: self.tab_order,
-            dragging_tab: self
-                .tab_press
-                .as_ref()
-                .and_then(|p| p.dragging.then_some(p.tab)),
             tasks: views::TasksView {
                 todos: self.notes.todos(),
                 draft: &self.todo_draft,
@@ -1317,6 +1579,48 @@ impl Notch {
             },
             notifs,
         };
+        if let View::Open(tab) = self.look.view {
+            let unread = self.inbox.unread_count();
+            let anim = crate::prefs::get().anim;
+            if self
+                .header_vis
+                .as_ref()
+                .is_some_and(|hv| hv.matches(f.x0, f.w))
+            {
+                if let Some(hv) = self.header_vis.as_mut() {
+                    hv.sync(
+                        &mut self.paint,
+                        tab,
+                        &self.tab_order,
+                        unread,
+                        self.battery,
+                        anim,
+                    );
+                    hv.push_regions(&self.tab_order, &mut self.regions);
+                }
+            } else {
+                if let Ok(hk) = self.body.header.Children() {
+                    let _ = hk.RemoveAll();
+                }
+                self.header_vis = header::HeaderVis::build(
+                    &mut self.paint,
+                    &self.body.header,
+                    f.x0,
+                    f.w,
+                    tab,
+                    &self.tab_order,
+                    unread,
+                    self.battery,
+                );
+                if let Some(hv) = &self.header_vis {
+                    hv.push_regions(&self.tab_order, &mut self.regions);
+                }
+            }
+        } else if self.header_vis.take().is_some() {
+            if let Ok(hk) = self.body.header.Children() {
+                let _ = hk.RemoveAll();
+            }
+        }
         views::draw(
             &mut self.paint,
             &c,
@@ -1328,26 +1632,37 @@ impl Notch {
         );
         if let Some(r) = self
             .hover_act
+            .filter(|a| !matches!(a, Action::Tab(_) | Action::Settings))
             .and_then(|a| self.regions.iter().find(|r| r.action == a))
         {
             if let Some(v) = &r.vis {
                 let k = hover_scale(r.action);
-                let _ = v.SetCenterPoint(Vector3 {
-                    X: r.x + r.w / 2.0,
-                    Y: r.y + r.h / 2.0,
-                    Z: 0.0,
-                });
+                let _ = v.SetCenterPoint(r.center_pt());
                 let _ = v.SetScale(Vector3 { X: k, Y: k, Z: 1.0 });
             }
         }
+        self.last_compact_notif_id = (self.look.view == View::Compact(state::Activity::Notif))
+            .then(|| self.top_compact_notif_id())
+            .flatten();
         self.sync_visualizer();
         self.sync_progress();
     }
 
-    fn retire_content(&mut self, ms: u32) {
+    fn refresh_header_regions(&mut self) {
+        self.regions
+            .retain(|r| !matches!(r.action, Action::Tab(_) | Action::Settings));
+        if let Some(hv) = &self.header_vis {
+            hv.push_regions(&self.tab_order, &mut self.regions);
+        }
+    }
+
+    fn retire_content(&mut self, ms: u32, include_header: bool) {
         let go = || -> windows_core::Result<()> {
-            let kids = self.body.content.Children()?;
-            let old: Vec<Visual> = kids.clone().into_iter().collect();
+            if let Ok(g) = self.body.ghost.cast::<CompositionObject>() {
+                for prop in ["Opacity", "Offset.X", "Offset.Y"] {
+                    let _ = g.StopAnimation(&HSTRING::from(prop));
+                }
+            }
             let ghost = self.body.ghost.Children()?;
             ghost.RemoveAll()?;
             self.body.ghost.SetOffset(Vector3 {
@@ -1355,9 +1670,20 @@ impl Notch {
                 Y: 0.0,
                 Z: 0.0,
             })?;
+            self.body.ghost.SetOpacity(1.0)?;
+            let kids = self.body.content.Children()?;
+            let old: Vec<Visual> = kids.clone().into_iter().collect();
             for v in &old {
                 kids.Remove(v)?;
                 ghost.InsertAtTop(v)?;
+            }
+            if include_header {
+                let hkids = self.body.header.Children()?;
+                let hold: Vec<Visual> = hkids.clone().into_iter().collect();
+                for v in &hold {
+                    hkids.Remove(v)?;
+                    ghost.InsertAtTop(v)?;
+                }
             }
             let g: CompositionObject = self.body.ghost.cast()?;
             keyframes(&self.paint.comp, &g, "Opacity", 1.0, 0.0, ms, 0)
@@ -1366,18 +1692,50 @@ impl Notch {
         timer(self.hwnd, T_GHOST, 260);
     }
 
-    fn intro(&self, opening: bool) {
+    fn intro(&self, opening: bool, tab_dir: Option<f32>, view: View) {
         let go = || -> windows_core::Result<()> {
-            let c: CompositionObject = self.body.content.cast()?;
             let comp = &self.paint.comp;
+            if let Some(dir) = tab_dir {
+                if let Ok(c) = self.body.content.cast::<CompositionObject>() {
+                    for prop in ["Scale.X", "Scale.Y", "Offset.Y"] {
+                        let _ = c.StopAnimation(&HSTRING::from(prop));
+                    }
+                }
+                self.body.content.SetScale(Vector3 {
+                    X: 1.0,
+                    Y: 1.0,
+                    Z: 1.0,
+                })?;
+                let c: CompositionObject = self.body.content.cast()?;
+                let shift = dir * motion::TAB_SLIDE_DP * self.dpi;
+                keyframes(comp, &c, "Offset.X", shift, 0.0, motion::TAB_SLIDE_MS, 0)?;
+                keyframes(
+                    comp,
+                    &c,
+                    "Opacity",
+                    0.0,
+                    1.0,
+                    motion::TAB_FADE_MS,
+                    motion::TAB_FADE_DELAY_MS,
+                )?;
+                return Ok(());
+            }
+
+            let c: CompositionObject = self.body.content.cast()?;
             if opening {
                 let cx = self.x0() + self.size.w / 2.0;
+                let (d, ms) = (motion::CONTENT_DELAY_MS, motion::CONTENT_FADE_MS);
+                let _ = c.StopAnimation(&HSTRING::from("Offset.X"));
                 self.body.content.SetCenterPoint(Vector3 {
                     X: cx,
                     Y: 0.0,
                     Z: 0.0,
                 })?;
-                let (d, ms) = (motion::CONTENT_DELAY_MS, motion::CONTENT_FADE_MS);
+                self.body.content.SetOffset(Vector3 {
+                    X: 0.0,
+                    Y: 0.0,
+                    Z: 0.0,
+                })?;
                 keyframes(comp, &c, "Opacity", 0.0, 1.0, ms, d)?;
                 keyframes(
                     comp,
@@ -1405,19 +1763,75 @@ impl Notch {
                     0.0,
                     ms + 60,
                     d,
-                )
+                )?;
+
+                if matches!(view, View::Open(_)) {
+                    let hc: CompositionObject = self.body.header.cast()?;
+                    let _ = hc.StopAnimation(&HSTRING::from("Offset.X"));
+                    self.body.header.SetCenterPoint(Vector3 {
+                        X: cx,
+                        Y: 0.0,
+                        Z: 0.0,
+                    })?;
+                    self.body.header.SetOffset(Vector3 {
+                        X: 0.0,
+                        Y: 0.0,
+                        Z: 0.0,
+                    })?;
+                    keyframes(comp, &hc, "Opacity", 0.0, 1.0, ms, d)?;
+                    keyframes(
+                        comp,
+                        &hc,
+                        "Scale.X",
+                        motion::CONTENT_SCALE_FROM,
+                        1.0,
+                        ms + 60,
+                        d,
+                    )?;
+                    keyframes(
+                        comp,
+                        &hc,
+                        "Scale.Y",
+                        motion::CONTENT_SCALE_FROM,
+                        1.0,
+                        ms + 60,
+                        d,
+                    )?;
+                    keyframes(
+                        comp,
+                        &hc,
+                        "Offset.Y",
+                        -motion::CONTENT_RISE_DP * self.dpi,
+                        0.0,
+                        ms + 60,
+                        d,
+                    )?;
+                }
+                Ok(())
             } else {
-                self.body.content.SetScale(Vector3 {
-                    X: 1.0,
-                    Y: 1.0,
-                    Z: 1.0,
+                for prop in ["Scale.X", "Scale.Y", "Offset.X", "Offset.Y"] {
+                    let _ = c.StopAnimation(&HSTRING::from(prop));
+                }
+                self.body.content.SetCenterPoint(Vector3 {
+                    X: self.x0() + self.size.w / 2.0,
+                    Y: self.size.h / 2.0,
+                    Z: 0.0,
                 })?;
                 self.body.content.SetOffset(Vector3 {
                     X: 0.0,
                     Y: 0.0,
                     Z: 0.0,
                 })?;
-                keyframes(comp, &c, "Opacity", 0.0, 1.0, 150, 50)
+                if view == View::Compact(state::Activity::Notif) {
+                    keyframes(comp, &c, "Scale.X", 0.96, 1.0, 180, 15)?;
+                    keyframes(comp, &c, "Scale.Y", 0.96, 1.0, 180, 15)?;
+                    keyframes(comp, &c, "Offset.Y", -6.0 * self.dpi, 0.0, 180, 15)?;
+                    keyframes(comp, &c, "Opacity", 0.0, 1.0, 160, 15)
+                } else {
+                    keyframes(comp, &c, "Scale.X", 0.985, 1.0, 150, 15)?;
+                    keyframes(comp, &c, "Scale.Y", 0.985, 1.0, 150, 15)?;
+                    keyframes(comp, &c, "Opacity", 0.0, 1.0, 145, 15)
+                }
             }
         };
         let _ = go();
@@ -1697,10 +2111,15 @@ impl Notch {
                 true
             }
             Some(Action::Tab(t)) => {
+                if let Some(hv) = self.header_vis.as_mut() {
+                    hv.begin_hold(t, TAB_HOLD_MS, crate::prefs::get().anim);
+                }
                 self.tab_press = Some(TabPress {
                     tab: t,
                     start_x: x,
                     start_y: y,
+                    grab_dx: 0.0,
+                    drag_x: 0.0,
                     dragging: false,
                 });
                 timer(self.hwnd, T_TAB_HOLD, TAB_HOLD_MS);
@@ -1723,16 +2142,41 @@ impl Notch {
         if !tp.dragging {
             if (x - tp.start_x).hypot(y - tp.start_y) > 10.0 * self.dpi {
                 kill(self.hwnd, T_TAB_HOLD);
+                if let Some(hv) = self.header_vis.as_mut() {
+                    hv.cancel_hold(crate::prefs::get().anim);
+                }
                 self.tab_press = None;
             }
             return;
         }
-        let tab = tp.tab;
-        let centers = views::tab_slot_centers(&self.paint, self.x0(), &self.tab_order);
+        let (tab, grab_dx) = (tp.tab, tp.grab_dx);
+        let (clamped_x, drag_cx) = if let Some(hv) = self.header_vis.as_mut() {
+            hv.move_drag(tab, x - grab_dx)
+        } else {
+            return;
+        };
+        if let Some(tp) = self.tab_press.as_mut() {
+            tp.drag_x = clamped_x;
+        }
+        let centers = self
+            .header_vis
+            .as_ref()
+            .map(|hv| hv.slot_centers(&self.tab_order))
+            .unwrap_or_default();
         let cur = self.tab_order.iter().position(|t| *t == tab).unwrap_or(0);
-        let target = state::drag_target_slot(x, cur, &centers);
+        let target = state::drag_target_slot(drag_cx, cur, &centers);
         if state::move_tab(&mut self.tab_order, cur, target) {
-            self.render();
+            if let (Mode::Open(active_tab), Some(hv)) = (self.mode, self.header_vis.as_mut()) {
+                hv.sync(
+                    &mut self.paint,
+                    active_tab,
+                    &self.tab_order,
+                    self.inbox.unread_count(),
+                    self.battery,
+                    crate::prefs::get().anim,
+                );
+            }
+            self.refresh_header_regions();
         }
     }
 
@@ -1753,11 +2197,29 @@ impl Notch {
             kill(self.hwnd, T_TAB_HOLD);
             if tp.dragging {
                 self.save_tab_order();
-                self.render();
+                let cur = match self.mode {
+                    Mode::Open(t) => t,
+                    _ => tp.tab,
+                };
+                if let Some(hv) = self.header_vis.as_mut() {
+                    hv.end_drag(
+                        &mut self.paint,
+                        cur,
+                        &self.tab_order,
+                        self.inbox.unread_count(),
+                        self.battery,
+                        tp.drag_x,
+                        crate::prefs::get().anim,
+                    );
+                }
+                self.refresh_header_regions();
                 if !self.tracking && matches!(self.mode, Mode::Open(_)) {
                     timer(self.hwnd, T_LEAVE, motion::LEAVE_GRACE_MS);
                 }
                 return true;
+            }
+            if let Some(hv) = self.header_vis.as_mut() {
+                hv.cancel_hold(crate::prefs::get().anim);
             }
         }
         false
@@ -1774,7 +2236,24 @@ impl Notch {
             kill(self.hwnd, T_TAB_HOLD);
             if tp.dragging {
                 self.save_tab_order();
-                need_render = true;
+                let cur = match self.mode {
+                    Mode::Open(t) => t,
+                    _ => tp.tab,
+                };
+                if let Some(hv) = self.header_vis.as_mut() {
+                    hv.end_drag(
+                        &mut self.paint,
+                        cur,
+                        &self.tab_order,
+                        self.inbox.unread_count(),
+                        self.battery,
+                        tp.drag_x,
+                        crate::prefs::get().anim,
+                    );
+                }
+                self.refresh_header_regions();
+            } else if let Some(hv) = self.header_vis.as_mut() {
+                hv.cancel_hold(crate::prefs::get().anim);
             }
         }
         if need_render {
@@ -1785,16 +2264,19 @@ impl Notch {
     fn load_shelf_icons(&mut self) {
         let px = (40.0 * self.dpi).round() as i32;
         for it in self.shelf.items().iter().take(8) {
-            if self.shelf_icons.contains_key(&it.path) {
+            if self.shelf_icons.contains_key(&it.path)
+                || self.shelf_icons_pending.contains(&it.path)
+            {
                 continue;
             }
-            let bmp = azr_platform::icons::thumbnail(&it.path, px)
-                .or_else(|| azr_platform::icons::load(&it.path, px));
-            if let Some(b) = bmp {
-                if let Ok(s) = self.paint.gfx.surface_from_bgra(b.w, b.h, &b.bgra) {
-                    self.shelf_icons.insert(it.path.clone(), s);
-                }
-            }
+            self.shelf_icons_pending.insert(it.path.clone());
+            let _ = self
+                .icon_worker
+                .requests
+                .send(azr_platform::icons::Request::Shelf {
+                    path: it.path.clone(),
+                    px,
+                });
         }
     }
 
@@ -1991,16 +2473,7 @@ impl Notch {
             let Some(v) = &r.vis else { continue };
             let to = if on { hover_scale(r.action) } else { 1.0 };
             let Ok(comp) = v.Compositor() else { continue };
-            let _ = crate::motion::hover_pop(
-                &comp,
-                v,
-                Vector3 {
-                    X: r.x + r.w / 2.0,
-                    Y: r.y + r.h / 2.0,
-                    Z: 0.0,
-                },
-                to,
-            );
+            let _ = crate::motion::hover_pop(&comp, v, r.center_pt(), to);
         }
         self.hover_act = hit;
     }
@@ -2064,7 +2537,9 @@ impl Notch {
         }
     }
 
-    fn save_notes(&self) {
+    fn save_notes(&mut self) {
+        self.notes_dirty = false;
+        kill(self.hwnd, T_NOTES_SAVE);
         let dir = crate::paths::config_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             log::line("notch", &format!("folder catatan gagal dibuat: {e}"));
@@ -2072,6 +2547,18 @@ impl Notch {
         }
         if let Err(e) = std::fs::write(notes_path(), self.notes.serialize()) {
             log::line("notch", &format!("catatan gagal disimpan: {e}"));
+        }
+    }
+
+    fn schedule_save_notes(&mut self) {
+        self.notes_dirty = true;
+        timer(self.hwnd, T_NOTES_SAVE, 400);
+    }
+
+    fn flush_notes(&mut self) {
+        kill(self.hwnd, T_NOTES_SAVE);
+        if self.notes_dirty {
+            self.save_notes();
         }
     }
 
@@ -2128,7 +2615,7 @@ impl Notch {
             .note_line_count()
             .saturating_sub(views::VISIBLE_NOTE_LINES);
         self.note_scroll = self.note_scroll.min(max_note);
-        self.save_notes();
+        self.flush_notes();
         self.render();
         if restore_fg {
             let fg = std::mem::take(&mut self.prev_fg);
@@ -2191,10 +2678,7 @@ impl Notch {
             }
             views::EditTarget::Note => {
                 if self.notes.push_note_char(ch) {
-                    self.note_scroll = self
-                        .note_line_count()
-                        .saturating_sub(views::VISIBLE_NOTE_LINES);
-                    self.save_notes();
+                    self.schedule_save_notes();
                     self.render();
                 }
             }
@@ -2221,16 +2705,33 @@ impl Notch {
                         self.todo_scroll = 0;
                         self.save_notes();
                         self.render();
+                        if crate::prefs::get().anim {
+                            if let Some(sc) = &self.live_vis.todo_scroll {
+                                let slide = -self.live_vis.todo_stride.max(12.0 * self.dpi);
+                                let _ = sc.SetOffset(Vector3 {
+                                    X: 0.0,
+                                    Y: slide,
+                                    Z: 0.0,
+                                });
+                                if let Ok(o) = sc.cast::<CompositionObject>() {
+                                    spring(
+                                        &self.paint.comp,
+                                        &o,
+                                        "Offset.Y",
+                                        0.0,
+                                        motion::SCROLL_RATIO,
+                                        motion::SCROLL_PERIOD_MS,
+                                    );
+                                }
+                            }
+                        }
                     } else {
                         return self.end_edit(true);
                     }
                 }
                 views::EditTarget::Note => {
                     if self.notes.push_note_char('\n') {
-                        self.note_scroll = self
-                            .note_line_count()
-                            .saturating_sub(views::VISIBLE_NOTE_LINES);
-                        self.save_notes();
+                        self.schedule_save_notes();
                         self.render();
                     }
                 }
@@ -2253,10 +2754,7 @@ impl Notch {
                         self.notes.pop_note_char()
                     };
                     if ok {
-                        self.note_scroll = self
-                            .note_line_count()
-                            .saturating_sub(views::VISIBLE_NOTE_LINES);
-                        self.save_notes();
+                        self.schedule_save_notes();
                     }
                     ok
                 }
@@ -2286,10 +2784,7 @@ impl Notch {
                     }
                     views::EditTarget::Note => {
                         if self.notes.append_note(&clip) {
-                            self.note_scroll = self
-                                .note_line_count()
-                                .saturating_sub(views::VISIBLE_NOTE_LINES);
-                            self.save_notes();
+                            self.schedule_save_notes();
                             self.render();
                         }
                     }
@@ -2381,6 +2876,29 @@ impl Notch {
                 if self.notes.toggle_todo(i) {
                     self.save_notes();
                     self.render();
+                    if crate::prefs::get().anim {
+                        if let Some((_, vis, cx, cy)) =
+                            self.live_vis.todo_checks.iter().find(|(idx, ..)| *idx == i)
+                        {
+                            let _ = vis.SetScale(Vector3 {
+                                X: 0.78,
+                                Y: 0.78,
+                                Z: 1.0,
+                            });
+                            let _ = crate::motion::spring_scale(
+                                &self.paint.comp,
+                                vis,
+                                Vector3 {
+                                    X: *cx,
+                                    Y: *cy,
+                                    Z: 0.0,
+                                },
+                                1.0,
+                                0.70,
+                                130,
+                            );
+                        }
+                    }
                 }
             }
             Action::TodoDelete(i) => {
@@ -2388,6 +2906,25 @@ impl Notch {
                     self.clamp_todo_scroll();
                     self.save_notes();
                     self.render();
+                    if crate::prefs::get().anim {
+                        if let Some(sc) = &self.live_vis.todo_scroll {
+                            let _ = sc.SetOffset(Vector3 {
+                                X: 0.0,
+                                Y: 10.0 * self.dpi,
+                                Z: 0.0,
+                            });
+                            if let Ok(o) = sc.cast::<CompositionObject>() {
+                                spring(
+                                    &self.paint.comp,
+                                    &o,
+                                    "Offset.Y",
+                                    0.0,
+                                    motion::SCROLL_RATIO,
+                                    motion::SCROLL_PERIOD_MS,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Action::TodoClearDone => {
@@ -2395,6 +2932,25 @@ impl Notch {
                     self.clamp_todo_scroll();
                     self.save_notes();
                     self.render();
+                    if crate::prefs::get().anim {
+                        if let Some(sc) = &self.live_vis.todo_scroll {
+                            let _ = sc.SetOffset(Vector3 {
+                                X: 0.0,
+                                Y: 10.0 * self.dpi,
+                                Z: 0.0,
+                            });
+                            if let Ok(o) = sc.cast::<CompositionObject>() {
+                                spring(
+                                    &self.paint.comp,
+                                    &o,
+                                    "Offset.Y",
+                                    0.0,
+                                    motion::SCROLL_RATIO,
+                                    motion::SCROLL_PERIOD_MS,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Action::NoteClear => {
@@ -2408,12 +2964,37 @@ impl Notch {
                 if self.inbox.dismiss_index(i) {
                     self.clamp_notif_scroll();
                     self.refresh();
+                    if self.mode == Mode::Open(Tab::Notif) && crate::prefs::get().anim {
+                        if let Some(sc) = &self.live_vis.notif_scroll {
+                            let _ = sc.SetOffset(Vector3 {
+                                X: 0.0,
+                                Y: 12.0 * self.dpi,
+                                Z: 0.0,
+                            });
+                            if let Ok(o) = sc.cast::<CompositionObject>() {
+                                spring(
+                                    &self.paint.comp,
+                                    &o,
+                                    "Offset.Y",
+                                    0.0,
+                                    motion::SCROLL_RATIO,
+                                    motion::SCROLL_PERIOD_MS,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Action::NotifDismissTop => {
+                let was_compact_notif = self.look.view == View::Compact(state::Activity::Notif);
                 if self.inbox.dismiss_latest_unread() {
                     self.clamp_notif_scroll();
-                    self.refresh();
+                    let next_look = state::look(self.mode, state::activity(&self.live()));
+                    if was_compact_notif && next_look == self.look && !self.overlap.fullscreen {
+                        self.cross_slide_compact_notif();
+                    } else {
+                        self.refresh();
+                    }
                 }
             }
             Action::NotifClear => {
@@ -2427,6 +3008,7 @@ impl Notch {
     }
 
     fn on_wheel(&mut self, delta: i16) {
+        let now = self.now_ms();
         if self.mode == Mode::Open(Tab::Notif) {
             if let Some((_, cy)) = self.cursor_client() {
                 if cy >= self.paint.px(48.0) {
@@ -2436,12 +3018,39 @@ impl Notch {
                         .len()
                         .saturating_sub(views::VISIBLE_NOTIFS);
                     if max > 0 {
-                        self.notif_scroll = if delta > 0 {
-                            self.notif_scroll.saturating_sub(1)
-                        } else {
-                            (self.notif_scroll + 1).min(max)
-                        };
-                        self.render();
+                        let step = self.list_wheel.feed(delta, now);
+                        if step == 0 {
+                            return;
+                        }
+                        let old = self.notif_scroll;
+                        let next = (old as isize + step as isize).clamp(0, max as isize) as usize;
+                        if next != old {
+                            let rem_y = self
+                                .live_vis
+                                .notif_scroll
+                                .as_ref()
+                                .and_then(|sc| sc.Offset().ok())
+                                .map_or(0.0, |v| v.Y);
+                            let old_thumb_y = self
+                                .live_vis
+                                .notif_thumb
+                                .as_ref()
+                                .and_then(|t| t.Offset().ok())
+                                .map(|v| v.Y)
+                                .or(self.live_vis.notif_thumb_y);
+                            self.notif_scroll = next;
+                            self.render();
+                            let stride = self.live_vis.notif_stride;
+                            let start_dy = (rem_y + (next as isize - old as isize) as f32 * stride)
+                                .clamp(-1.5 * stride, 1.5 * stride);
+                            self.animate_scroll_spring(
+                                &self.live_vis.notif_scroll,
+                                &self.live_vis.notif_thumb,
+                                old_thumb_y,
+                                self.live_vis.notif_thumb_y,
+                                start_dy,
+                            );
+                        }
                     }
                     return;
                 }
@@ -2450,7 +3059,6 @@ impl Notch {
         if self.mode == Mode::Open(Tab::Tasks) {
             if let Some((cx, cy)) = self.cursor_client() {
                 if cy >= self.paint.px(48.0) {
-                    let step_up = delta > 0;
                     if cx < views::tasks_split_x(self.x0(), self.dpi) {
                         let max = self
                             .notes
@@ -2458,12 +3066,41 @@ impl Notch {
                             .len()
                             .saturating_sub(views::VISIBLE_TODOS);
                         if max > 0 {
-                            self.todo_scroll = if step_up {
-                                self.todo_scroll.saturating_sub(1)
-                            } else {
-                                (self.todo_scroll + 1).min(max)
-                            };
-                            self.render();
+                            let step = self.list_wheel.feed(delta, now);
+                            if step == 0 {
+                                return;
+                            }
+                            let old = self.todo_scroll;
+                            let next =
+                                (old as isize + step as isize).clamp(0, max as isize) as usize;
+                            if next != old {
+                                let rem_y = self
+                                    .live_vis
+                                    .todo_scroll
+                                    .as_ref()
+                                    .and_then(|sc| sc.Offset().ok())
+                                    .map_or(0.0, |v| v.Y);
+                                let old_thumb_y = self
+                                    .live_vis
+                                    .todo_thumb
+                                    .as_ref()
+                                    .and_then(|t| t.Offset().ok())
+                                    .map(|v| v.Y)
+                                    .or(self.live_vis.todo_thumb_y);
+                                self.todo_scroll = next;
+                                self.render();
+                                let stride = self.live_vis.todo_stride;
+                                let start_dy = (rem_y
+                                    + (next as isize - old as isize) as f32 * stride)
+                                    .clamp(-1.5 * stride, 1.5 * stride);
+                                self.animate_scroll_spring(
+                                    &self.live_vis.todo_scroll,
+                                    &self.live_vis.todo_thumb,
+                                    old_thumb_y,
+                                    self.live_vis.todo_thumb_y,
+                                    start_dy,
+                                );
+                            }
                         }
                         return;
                     }
@@ -2472,12 +3109,41 @@ impl Notch {
                             .note_line_count()
                             .saturating_sub(views::VISIBLE_NOTE_LINES);
                         if max > 0 {
-                            self.note_scroll = if step_up {
-                                self.note_scroll.saturating_sub(1)
-                            } else {
-                                (self.note_scroll + 1).min(max)
-                            };
-                            self.render();
+                            let step = self.list_wheel.feed(delta, now);
+                            if step == 0 {
+                                return;
+                            }
+                            let old = self.note_scroll;
+                            let next =
+                                (old as isize + step as isize).clamp(0, max as isize) as usize;
+                            if next != old {
+                                let rem_y = self
+                                    .live_vis
+                                    .note_scroll
+                                    .as_ref()
+                                    .and_then(|sc| sc.Offset().ok())
+                                    .map_or(0.0, |v| v.Y);
+                                let old_thumb_y = self
+                                    .live_vis
+                                    .note_thumb
+                                    .as_ref()
+                                    .and_then(|t| t.Offset().ok())
+                                    .map(|v| v.Y)
+                                    .or(self.live_vis.note_thumb_y);
+                                self.note_scroll = next;
+                                self.render();
+                                let stride = self.live_vis.note_stride;
+                                let start_dy = (rem_y
+                                    + (next as isize - old as isize) as f32 * stride)
+                                    .clamp(-1.5 * stride, 1.5 * stride);
+                                self.animate_scroll_spring(
+                                    &self.live_vis.note_scroll,
+                                    &self.live_vis.note_thumb,
+                                    old_thumb_y,
+                                    self.live_vis.note_thumb_y,
+                                    start_dy,
+                                );
+                            }
                         }
                         return;
                     }
@@ -2488,9 +3154,13 @@ impl Notch {
             return;
         }
         if let Mode::Open(cur) = self.mode {
+            let step = self.tab_wheel.feed(delta, now);
+            if step == 0 {
+                return;
+            }
             let i = self.tab_order.iter().position(|t| *t == cur).unwrap_or(0) as i32;
             let n = self.tab_order.len() as i32;
-            let next = self.tab_order[(i + if delta > 0 { -1 } else { 1 }).rem_euclid(n) as usize];
+            let next = self.tab_order[(i + step).rem_euclid(n) as usize];
             self.dispatch(Event::SelectTab(next));
         }
     }
@@ -2684,6 +3354,18 @@ impl Notch {
         self.update_visibility();
         self.sync_download_watch();
         self.sync_notif_watch();
+        self.header_vis = None;
+        if let Ok(hk) = self.body.header.Children() {
+            let _ = hk.RemoveAll();
+        }
+        if let Some(sh) = self.shadow.as_mut() {
+            sh.prewarm(
+                &self.paint.gfx,
+                self.dpi,
+                crate::prefs::round(crate::prefs::Role::Notch),
+                island_gap(self.dpi) > 0.0,
+            );
+        }
         self.first = true;
         self.refresh();
         log::line(
@@ -2743,11 +3425,29 @@ impl Notch {
         });
         self.body.resize(win);
         self.paint.reset(dpi);
+        self.header_vis = None;
+        if let Ok(hk) = self.body.header.Children() {
+            let _ = hk.RemoveAll();
+        }
         if dpi_changed {
+            self.app_icons.clear();
+            self.app_icons_pending.clear();
+            self.shelf_icons.clear();
+            self.shelf_icons_pending.clear();
+            self.dl_icons.clear();
+            self.dl_icons_pending.clear();
             self.body.remake_ears(&self.paint.gfx, dpi, self.tier);
             if let Some(sh) = self.shadow.as_mut() {
                 sh.pad = (SHADOW_PAD * dpi).round();
             }
+        }
+        if let Some(sh) = self.shadow.as_mut() {
+            sh.prewarm(
+                &self.paint.gfx,
+                dpi,
+                crate::prefs::round(crate::prefs::Role::Notch),
+                island_gap(dpi) > 0.0,
+            );
         }
         self.place_shadow_window();
         self.place_strip();
@@ -2787,17 +3487,32 @@ impl Notch {
                         & 0x8000)
                         != 0
                 };
-                if lbtn_down && matches!(self.mode, Mode::Open(_)) {
-                    if let Some(tp) = self.tab_press.as_mut() {
-                        tp.dragging = true;
+                if lbtn_down {
+                    if let Mode::Open(cur) = self.mode {
+                        let cursor_x = self.cursor_client().map(|(x, _)| x);
+                        self.on_hover(-1.0, -1.0);
                         let _ = self.end_edit(false);
-                        self.hover_act = None;
-                        self.render();
+                        let unread = self.inbox.unread_count();
+                        let animate = crate::prefs::get().anim;
+                        if let Some(tp) = self.tab_press.as_mut() {
+                            tp.dragging = true;
+                            if let Some(hv) = self.header_vis.as_mut() {
+                                let (slot_x, _) = hv.begin_drag(tp.tab, cur, unread, animate);
+                                tp.grab_dx = cursor_x.unwrap_or(tp.start_x) - slot_x;
+                                tp.drag_x = slot_x;
+                            }
+                        }
+                    } else {
+                        self.tab_press = None;
                     }
                 } else {
+                    if let Some(hv) = self.header_vis.as_mut() {
+                        hv.cancel_hold(crate::prefs::get().anim);
+                    }
                     self.tab_press = None;
                 }
             }
+            T_NOTES_SAVE => self.flush_notes(),
             T_NOTIF_UNCLOAK => {
                 azr_platform::notif::uncloak_hidden();
             }
@@ -3046,6 +3761,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with(hwnd, |d| d.on_notif());
             LRESULT(0)
         }
+        WM_ICONS => {
+            with(hwnd, |d| d.on_icons());
+            LRESULT(0)
+        }
         WM_DND => {
             with(hwnd, |d| d.on_dnd(wp.0, lp));
             LRESULT(0)
@@ -3179,6 +3898,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_DESTROY => {
+            with(hwnd, |d| d.flush_notes());
             NOTCH_HWND.store(0, Ordering::Relaxed);
             LRESULT(0)
         }

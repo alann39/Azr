@@ -174,9 +174,9 @@ pub fn vec3(
         .StartAnimation(&HSTRING::from(prop), &a)
 }
 
-pub const HOVER_POP_MS: u32 = 280;
+pub const HOVER_POP_MS: u32 = 180;
 pub const HOVER_ROW: f32 = 1.03;
-pub const HOVER_BUTTON: f32 = 1.08;
+pub const HOVER_BUTTON: f32 = 1.055;
 
 pub fn fit_pop(want: f32, half: f32, room: f32) -> f32 {
     if half <= 0.0 {
@@ -186,7 +186,7 @@ pub fn fit_pop(want: f32, half: f32, room: f32) -> f32 {
 }
 
 pub fn pop_ease(comp: &Compositor) -> Result<CompositionEasingFunction> {
-    comp.CreateCubicBezierEasingFunction(Vector2 { X: 0.3, Y: 2.0 }, Vector2 { X: 0.32, Y: 1.0 })?
+    comp.CreateCubicBezierEasingFunction(Vector2 { X: 0.22, Y: 1.32 }, Vector2 { X: 0.36, Y: 1.0 })?
         .cast()
 }
 
@@ -200,6 +200,29 @@ pub fn slide_pop(comp: &Compositor, v: &impl Interface, from: Vector3, to: Vecto
     a.SetDuration(dur(HOVER_POP_MS + 40))?;
     v.cast::<CompositionObject>()?
         .StartAnimation(&HSTRING::from("Offset"), &a)
+}
+
+pub fn spring_scale(
+    comp: &Compositor,
+    v: &impl Interface,
+    center: Vector3,
+    to: f32,
+    ratio: f32,
+    period_ms: u32,
+) -> Result<()> {
+    let vis: windows::UI::Composition::Visual = v.cast()?;
+    vis.SetCenterPoint(center)?;
+    let obj: CompositionObject = vis.cast()?;
+    let val = windows::Foundation::PropertyValue::CreateSingle(to)?
+        .cast::<windows::Foundation::IReference<f32>>()?;
+    for prop in ["Scale.X", "Scale.Y"] {
+        let a = comp.CreateSpringScalarAnimation()?;
+        a.SetDampingRatio(ratio)?;
+        a.SetPeriod(dur(period_ms))?;
+        a.SetFinalValue(&val)?;
+        obj.StartAnimation(&HSTRING::from(prop), &a)?;
+    }
+    Ok(())
 }
 
 pub fn hover_pop(comp: &Compositor, v: &impl Interface, center: Vector3, to: f32) -> Result<()> {

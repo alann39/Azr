@@ -54,6 +54,7 @@ pub struct Body {
     ear_tint: [SpriteVisual; 2],
     ear_mask: [CompositionDrawingSurface; 2],
     pub content: ContainerVisual,
+    pub header: ContainerVisual,
     pub ghost: ContainerVisual,
     clip: InsetClip,
     pub ear: f32,
@@ -92,11 +93,13 @@ impl Body {
         };
         let (l, r) = (make_ear(true)?, make_ear(false)?);
         let content = comp.CreateContainerVisual()?;
+        let header = comp.CreateContainerVisual()?;
         let ghost = comp.CreateContainerVisual()?;
         stage.Children()?.InsertAtTop(&ghost)?;
         stage.Children()?.InsertAtTop(&content)?;
+        stage.Children()?.InsertAtTop(&header)?;
         let clip = comp.CreateInsetClip()?;
-        for c in [&content, &ghost] {
+        for c in [&content, &header, &ghost] {
             c.SetSize(Vector2 {
                 X: win.0 as f32,
                 Y: win.1 as f32,
@@ -111,6 +114,7 @@ impl Body {
             ear_tint: [l.1, r.1],
             ear_mask: [l.2, r.2],
             content,
+            header,
             ghost,
             clip,
             ear,
@@ -122,7 +126,7 @@ impl Body {
     }
 
     pub fn resize(&self, win: (i32, i32)) {
-        for c in [&self.content, &self.ghost] {
+        for c in [&self.content, &self.header, &self.ghost] {
             let _ = c.SetSize(Vector2 {
                 X: win.0 as f32,
                 Y: win.1 as f32,

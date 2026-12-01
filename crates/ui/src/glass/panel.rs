@@ -415,7 +415,12 @@ impl GlassPanel {
         let mut p = self.p.get();
         p.radius = radius;
         self.p.set(p);
-        self.paint_rim(w, h)
+        let (ow, oh) = self.rim_wh.get();
+        let need_rim = p.liquify || (p.rim.A > 0 && ((w - ow).abs() > 0.5 || (h - oh).abs() > 0.5));
+        if need_rim {
+            self.paint_rim(w, h)?;
+        }
+        Ok(())
     }
 
     pub fn bind_x_width(

@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod iconplate;
 pub mod island;
 pub mod logo;
+pub mod lru;
 pub mod marker;
 pub mod menubar;
 pub mod mission;

@@ -250,3 +250,61 @@ pub fn spawn_worker(px: i32, notify: impl Fn() + Send + 'static) -> Worker {
         results: res_rx,
     }
 }
+
+pub enum Request {
+    App { id: String, px: i32 },
+    Shelf { path: String, px: i32 },
+    Path { key: String, path: String, px: i32 },
+}
+
+pub enum Reply {
+    App { id: String, bmp: Option<Bitmap> },
+    Shelf { path: String, bmp: Option<Bitmap> },
+    Path { key: String, bmp: Option<Bitmap> },
+}
+
+pub struct BatchWorker {
+    pub requests: Sender<Request>,
+    pub results: Receiver<Reply>,
+}
+
+pub fn spawn_batch_worker(notify: impl Fn() + Send + 'static) -> BatchWorker {
+    let (req_tx, req_rx) = channel::<Request>();
+    let (res_tx, res_rx) = channel();
+    std::thread::spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        while let Ok(req) = req_rx.recv() {
+            let reply = match req {
+                Request::App { id, px } => {
+                    let bmp = load(&format!("shell:AppsFolder\\{id}"), px).or_else(|| {
+                        id.to_ascii_lowercase()
+                            .ends_with(".exe")
+                            .then(|| crate::wins::enumerate::exe_path_of_running(&id))
+                            .flatten()
+                            .and_then(|p| load(&p, px))
+                    });
+                    Reply::App { id, bmp }
+                }
+                Request::Shelf { path, px } => {
+                    let bmp = thumbnail(&path, px).or_else(|| load(&path, px));
+                    Reply::Shelf { path, bmp }
+                }
+                Request::Path { key, path, px } => {
+                    let bmp = load(&path, px);
+                    Reply::Path { key, bmp }
+                }
+            };
+            if res_tx.send(reply).is_err() {
+                break;
+            }
+            notify();
+        }
+        if com {
+            unsafe { CoUninitialize() };
+        }
+    });
+    BatchWorker {
+        requests: req_tx,
+        results: res_rx,
+    }
+}

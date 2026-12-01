@@ -58,6 +58,7 @@ pub struct Region {
     pub h: f32,
     pub action: Action,
     pub vis: Option<ContainerVisual>,
+    pub center: Option<(f32, f32)>,
 }
 
 fn kids(c: &ContainerVisual) -> i32 {
@@ -90,6 +91,17 @@ impl Region {
     pub fn hit(&self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+
+    pub fn center_pt(&self) -> Vector3 {
+        let (cx, cy) = self
+            .center
+            .unwrap_or((self.x + self.w / 2.0, self.y + self.h / 2.0));
+        Vector3 {
+            X: cx,
+            Y: cy,
+            Z: 0.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -114,8 +126,6 @@ pub struct Data<'a> {
     pub cal: CalView<'a>,
     pub send: Option<SendView<'a>>,
     pub send_zone: bool,
-    pub tab_order: [Tab; 5],
-    pub dragging_tab: Option<Tab>,
     pub tasks: TasksView<'a>,
     pub notifs: NotifView<'a>,
 }
@@ -206,11 +216,23 @@ pub struct Live {
     pub lyric: Option<SpriteVisual>,
     pub lyric_scroll: Option<windows::UI::Composition::ContainerVisual>,
     pub lyric_shift: f32,
+    pub todo_scroll: Option<ContainerVisual>,
+    pub todo_stride: f32,
+    pub todo_thumb: Option<SpriteVisual>,
+    pub todo_thumb_y: Option<f32>,
+    pub todo_checks: Vec<(usize, ContainerVisual, f32, f32)>,
+    pub note_scroll: Option<ContainerVisual>,
+    pub note_stride: f32,
+    pub note_thumb: Option<SpriteVisual>,
+    pub note_thumb_y: Option<f32>,
+    pub notif_scroll: Option<ContainerVisual>,
+    pub notif_stride: f32,
+    pub notif_thumb: Option<SpriteVisual>,
+    pub notif_thumb_y: Option<f32>,
 }
 
 const ORANGE: [u8; 3] = [255, 159, 10];
 const GREEN: [u8; 3] = [48, 209, 88];
-const INK: [u8; 3] = [22, 22, 24];
 
 fn card(p: &Painter, c: &ContainerVisual, x: f32, y: f32, w: f32, h: f32) {
     p.rect(c, x, y, w, h, p.px(18.0), white(18));
@@ -239,18 +261,15 @@ pub fn draw(
         View::Compact(Activity::Download) => compact_download(p, c, f, d),
         View::Compact(Activity::Notif) => compact_notif(p, c, f, d, regions),
         View::Compact(Activity::Player) => compact_player(p, c, f, d, regions, live),
-        View::Open(tab) => {
-            header(p, c, f, tab, d, regions);
-            match tab {
-                Tab::Play => play(p, c, f, d, regions, live),
-                Tab::Shelf if d.send.is_some() => send_card(p, c, f, d, regions),
-                Tab::Shelf if d.shelf.is_empty() => shelf_empty(p, c, f),
-                Tab::Shelf => shelf_tab(p, c, f, d, regions),
-                Tab::Timer => timer(p, c, f, d, regions),
-                Tab::Tasks => tasks(p, c, f, d, regions),
-                Tab::Notif => notif_tab(p, c, f, d, regions),
-            }
-        }
+        View::Open(tab) => match tab {
+            Tab::Play => play(p, c, f, d, regions, live),
+            Tab::Shelf if d.send.is_some() => send_card(p, c, f, d, regions),
+            Tab::Shelf if d.shelf.is_empty() => shelf_empty(p, c, f),
+            Tab::Shelf => shelf_tab(p, c, f, d, regions),
+            Tab::Timer => timer(p, c, f, d, regions),
+            Tab::Tasks => tasks(p, c, f, d, regions, live),
+            Tab::Notif => notif_tab(p, c, f, d, regions, live),
+        },
         View::Drop => drop_zones(p, c, f, d, regions),
     }
     if matches!(look.view, View::Rest | View::Compact(_)) {
@@ -368,6 +387,7 @@ fn drop_zones(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions:
             h: zh,
             action: Action::Zone(i),
             vis: None,
+            center: None,
         });
     }
     if d.drop_count > 0 {
@@ -558,6 +578,7 @@ fn send_card(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
         h: bh,
         action: Action::SendDone,
         vis: None,
+        center: None,
     });
 }
 
@@ -600,6 +621,7 @@ fn shelf_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
         h: p.px(24.0),
         action: Action::ShelfClear,
         vis: None,
+        center: None,
     });
     let (tw, th, gap) = (p.px(96.0), p.px(78.0), p.px(8.0));
     let ty = top + p.px(28.0);
@@ -668,6 +690,7 @@ fn shelf_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
             h: th,
             action: Action::ShelfItem(i),
             vis: group_since(c, n0),
+            center: None,
         });
     }
 }
@@ -767,6 +790,7 @@ fn compact_player(
             h: hit,
             action: act,
             vis: group_since(c, n0),
+            center: None,
         });
     }
     let lx = ax + a + p.px(28.0);
@@ -1100,6 +1124,7 @@ fn music_card(
             h: p.px(24.0),
             action: Action::Seek(sx, sw),
             vis: None,
+            center: None,
         });
     }
     let cy = y + h - p.px(20.0);
@@ -1125,6 +1150,7 @@ fn music_card(
             h: p.px(32.0),
             action: a,
             vis: group_since(c, n0),
+            center: None,
         });
     }
 }
@@ -1311,169 +1337,6 @@ fn compact_charging(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data) {
         Anchor::Right,
         f.w / 2.0,
     );
-}
-
-fn tab_slot_widths(p: &Painter, order: &[Tab; 5]) -> [f32; 5] {
-    order.map(|t| (p.measure(tr(t.title()), 12.5, 600) + p.px(24.0)).max(p.px(52.0)))
-}
-
-pub fn tab_slot_centers(p: &Painter, x0: f32, order: &[Tab; 5]) -> [f32; 5] {
-    let widths = tab_slot_widths(p, order);
-    let mut sx = x0 + p.px(16.0) + p.px(3.0);
-    let mut centers = [0.0f32; 5];
-    for (i, w) in widths.iter().enumerate() {
-        centers[i] = sx + *w / 2.0;
-        sx += *w;
-    }
-    centers
-}
-
-fn header(
-    p: &mut Painter,
-    c: &ContainerVisual,
-    f: Frame,
-    cur: Tab,
-    d: &Data,
-    regions: &mut Vec<Region>,
-) {
-    let (cy, bh, pad) = (p.px(25.0), p.px(26.0), p.px(3.0));
-    let widths = tab_slot_widths(p, &d.tab_order);
-    let total: f32 = widths.iter().sum::<f32>() + 2.0 * pad;
-    let x = f.x0 + p.px(16.0);
-    let accent = crate::prefs::accent();
-    if d.dragging_tab.is_some() {
-        let b = p.px(1.5);
-        p.rect(
-            c,
-            x - b,
-            cy - bh / 2.0 - b,
-            total + 2.0 * b,
-            bh + 2.0 * b,
-            (bh + 2.0 * b) / 2.0,
-            Color {
-                A: 150,
-                R: accent[0],
-                G: accent[1],
-                B: accent[2],
-            },
-        );
-        p.rect(
-            c,
-            x,
-            cy - bh / 2.0,
-            total,
-            bh,
-            bh / 2.0,
-            Color {
-                A: 230,
-                R: 18,
-                G: 18,
-                B: 22,
-            },
-        );
-    }
-    p.rect(c, x, cy - bh / 2.0, total, bh, bh / 2.0, white(26));
-    let mut sx = x + pad;
-    let th = p.px(12.5) * 1.3;
-    for (t, w) in d.tab_order.iter().zip(&widths) {
-        let is_drag = d.dragging_tab == Some(*t);
-        let on = *t == cur;
-        let n0 = kids(c);
-        if is_drag {
-            p.rect(
-                c,
-                sx,
-                cy - bh / 2.0 + pad,
-                *w,
-                bh - 2.0 * pad,
-                (bh - 2.0 * pad) / 2.0,
-                Color {
-                    A: 245,
-                    R: accent[0],
-                    G: accent[1],
-                    B: accent[2],
-                },
-            );
-        } else if on {
-            p.rect(
-                c,
-                sx,
-                cy - bh / 2.0 + pad,
-                *w,
-                bh - 2.0 * pad,
-                (bh - 2.0 * pad) / 2.0,
-                white(236),
-            );
-        }
-        p.text(
-            c,
-            tr(t.title()),
-            sx + w / 2.0,
-            cy - th / 2.0,
-            12.5,
-            600,
-            if is_drag || !on { WHITE } else { INK },
-            if is_drag || on { 1.0 } else { 0.78 },
-            Anchor::Center,
-            *w,
-        );
-        if *t == Tab::Notif && d.notifs.unread > 0 && !on && !is_drag {
-            let dot = p.px(4.5);
-            p.rect(
-                c,
-                sx + w - p.px(9.5),
-                cy - p.px(7.0),
-                dot,
-                dot,
-                dot / 2.0,
-                Color {
-                    A: 255,
-                    R: accent[0],
-                    G: accent[1],
-                    B: accent[2],
-                },
-            );
-        }
-        regions.push(Region {
-            x: sx,
-            y: cy - bh / 2.0 - pad,
-            w: *w,
-            h: bh + 2.0 * pad,
-            action: Action::Tab(*t),
-            vis: group_since(c, n0),
-        });
-        sx += w;
-    }
-    let gx = f.x0 + f.w - p.px(28.0);
-    let n0 = kids(c);
-    p.sym(c, Sym::Gear, gx, cy, 16.0, WHITE, 0.7);
-    regions.push(Region {
-        x: gx - p.px(16.0),
-        y: cy - p.px(15.0),
-        w: p.px(32.0),
-        h: p.px(30.0),
-        action: Action::Settings,
-        vis: group_since(c, n0),
-    });
-    if let Some((pct, charging)) = d.battery {
-        let label = if charging {
-            format!("\u{26A1}{pct}%")
-        } else {
-            format!("{pct}%")
-        };
-        p.text(
-            c,
-            &label,
-            gx - p.px(18.0),
-            cy - th / 2.0,
-            12.5,
-            600,
-            if charging { GREEN } else { WHITE },
-            0.82,
-            Anchor::Right,
-            p.px(80.0),
-        );
-    }
 }
 
 fn play(
@@ -1871,6 +1734,7 @@ fn timer_card(
                 h: bd,
                 action: a,
                 vis: group_since(c, n0),
+                center: None,
             });
         }
         cx += bd + bgap;
@@ -1984,6 +1848,7 @@ fn calendar_card(
                 h: ny + dia - wy,
                 action: Action::CalDay(i),
                 vis: group_since(c, n0),
+                center: None,
             });
         }
     }
@@ -2105,32 +1970,55 @@ fn scrollbar(
     total: usize,
     visible: usize,
     start: usize,
-) {
+) -> Option<(SpriteVisual, f32)> {
     if total <= visible {
-        return;
+        return None;
     }
     let max_scroll = total - visible;
     let thumb_h = (visible as f32 / total as f32 * h).max(p.px(14.0)).min(h);
     let frac = start.min(max_scroll) as f32 / max_scroll as f32;
+    let ty = y + frac * (h - thumb_h);
     p.rect(c, x, y, w, h, w / 2.0, white(20));
-    p.rect(
-        c,
-        x,
-        y + frac * (h - thumb_h),
-        w,
-        thumb_h,
-        w / 2.0,
-        white(95),
-    );
+    let thumb = p.rect(c, x, ty, w, thumb_h, w / 2.0, white(95))?;
+    Some((thumb, ty))
 }
 
-fn tasks(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: &mut Vec<Region>) {
+fn scroll_viewport(
+    comp: &windows::UI::Composition::Compositor,
+    parent: &ContainerVisual,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> Option<ContainerVisual> {
+    let go = || -> windows_core::Result<ContainerVisual> {
+        let frame = comp.CreateContainerVisual()?;
+        frame.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        frame.SetSize(windows_numerics::Vector2 { X: w, Y: h })?;
+        frame.SetClip(&comp.CreateInsetClip()?)?;
+        parent.Children()?.InsertAtTop(&frame)?;
+        let sc = comp.CreateContainerVisual()?;
+        sc.SetSize(windows_numerics::Vector2 { X: w, Y: h })?;
+        frame.Children()?.InsertAtTop(&sc)?;
+        Ok(sc)
+    };
+    go().ok()
+}
+
+fn tasks(
+    p: &mut Painter,
+    c: &ContainerVisual,
+    f: Frame,
+    d: &Data,
+    regions: &mut Vec<Region>,
+    live: &mut Live,
+) {
     let (pad, gap) = (p.px(14.0), p.px(10.0));
     let (top, h) = (p.px(48.0), f.h - p.px(48.0) - pad);
     let lw = p.px(314.0);
     let rw = f.w - 2.0 * pad - lw - gap;
-    todo_card(p, c, f.x0 + pad, top, lw, h, d, regions);
-    note_card(p, c, f.x0 + pad + lw + gap, top, rw, h, d, regions);
+    todo_card(p, c, f.x0 + pad, top, lw, h, d, regions, live);
+    note_card(p, c, f.x0 + pad + lw + gap, top, rw, h, d, regions, live);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2143,6 +2031,7 @@ fn todo_card(
     h: f32,
     d: &Data,
     regions: &mut Vec<Region>,
+    live: &mut Live,
 ) {
     card(p, c, x, y, w, h);
     let tv = &d.tasks;
@@ -2201,6 +2090,7 @@ fn todo_card(
             h: p.px(24.0),
             action: Action::TodoClearDone,
             vis: None,
+            center: None,
         });
     } else if focused {
         p.text(
@@ -2285,6 +2175,7 @@ fn todo_card(
         h: ih,
         action: Action::TodoInput,
         vis: None,
+        center: None,
     });
 
     let (list_y, rh) = (y + p.px(63.0), p.px(27.0));
@@ -2310,23 +2201,26 @@ fn todo_card(
     let row_w = if has_bar { iw - p.px(8.0) } else { iw };
     let cb = p.px(15.0);
     let row_th = p.px(12.0) * 1.3;
+    let vp_x = x + p.px(10.0);
+    let vp_h = VISIBLE_TODOS as f32 * rh;
+    let Some(sc) = scroll_viewport(&p.comp, c, vp_x, list_y, row_w, vp_h) else {
+        return;
+    };
 
-    for (k_vis, (idx, item)) in tv
-        .todos
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(VISIBLE_TODOS)
-        .enumerate()
-    {
-        let ry = list_y + k_vis as f32 * rh;
-        let cx = x + p.px(14.0);
-        let cy = ry + (rh - cb) / 2.0;
+    let from = start.saturating_sub(1);
+    let to = (start + VISIBLE_TODOS + 1).min(tv.todos.len());
+    for (idx, item) in tv.todos.iter().enumerate().take(to).skip(from) {
+        let local_ry = (idx as isize - start as isize) as f32 * rh;
+        let win_ry = list_y + local_ry;
+        let local_cx = p.px(4.0);
+        let local_cy = local_ry + (rh - cb) / 2.0;
+        let in_view = idx >= start && idx < start + VISIBLE_TODOS;
+        let n0_cb = kids(&sc);
         if item.done {
             p.rect(
-                c,
-                cx,
-                cy,
+                &sc,
+                local_cx,
+                local_cy,
                 cb,
                 cb,
                 p.px(4.5),
@@ -2337,14 +2231,22 @@ fn todo_card(
                     B: GREEN[2],
                 },
             );
-            p.sym(c, Sym::Check, cx + cb / 2.0, cy + cb / 2.0, 9.5, WHITE, 1.0);
+            p.sym(
+                &sc,
+                Sym::Check,
+                local_cx + cb / 2.0,
+                local_cy + cb / 2.0,
+                9.5,
+                WHITE,
+                1.0,
+            );
         } else {
             let t = p.px(1.5);
-            p.rect(c, cx, cy, cb, cb, p.px(4.5), white(95));
+            p.rect(&sc, local_cx, local_cy, cb, cb, p.px(4.5), white(95));
             p.rect(
-                c,
-                cx + t,
-                cy + t,
+                &sc,
+                local_cx + t,
+                local_cy + t,
                 cb - 2.0 * t,
                 cb - 2.0 * t,
                 p.px(3.2),
@@ -2356,29 +2258,47 @@ fn todo_card(
                 },
             );
         }
+        if in_view {
+            if let Some(cb_vis) = group_since(&sc, n0_cb) {
+                live.todo_checks
+                    .push((idx, cb_vis, local_cx + cb / 2.0, local_cy + cb / 2.0));
+            }
+        }
 
-        let del_cx = x + p.px(10.0) + row_w - p.px(14.0);
-        let del_cy = ry + rh / 2.0;
-        let n0 = kids(c);
-        p.sym(c, Sym::XCircle, del_cx, del_cy, 13.0, WHITE, 0.45);
-        regions.push(Region {
-            x: del_cx - p.px(12.0),
-            y: ry,
-            w: p.px(24.0),
-            h: rh,
-            action: Action::TodoDelete(idx),
-            vis: group_since(c, n0),
-        });
+        let local_del_cx = row_w - p.px(14.0);
+        let local_del_cy = local_ry + rh / 2.0;
+        let n0 = kids(&sc);
+        p.sym(
+            &sc,
+            Sym::XCircle,
+            local_del_cx,
+            local_del_cy,
+            13.0,
+            WHITE,
+            0.45,
+        );
+        let del_vis = in_view.then(|| group_since(&sc, n0)).flatten();
+        if in_view {
+            regions.push(Region {
+                x: vp_x + local_del_cx - p.px(12.0),
+                y: win_ry,
+                w: p.px(24.0),
+                h: rh,
+                action: Action::TodoDelete(idx),
+                vis: del_vis,
+                center: Some((local_del_cx, local_del_cy)),
+            });
+        }
 
-        let text_x = x + p.px(36.0);
-        let max_text_w = (del_cx - p.px(14.0)) - text_x;
+        let local_text_x = p.px(26.0);
+        let max_text_w = (local_del_cx - p.px(14.0)) - local_text_x;
         let weight = if item.done { 400 } else { 500 };
         let shown = p.fit(&item.text, 12.0, weight, max_text_w);
         p.text(
-            c,
+            &sc,
             &shown,
-            text_x,
-            ry + rh / 2.0 - row_th / 2.0,
+            local_text_x,
+            local_ry + rh / 2.0 - row_th / 2.0,
             12.0,
             weight,
             WHITE,
@@ -2388,30 +2308,46 @@ fn todo_card(
         );
         if item.done && !shown.is_empty() {
             let line_w = p.measure(&shown, 12.0, weight).min(max_text_w);
-            p.rect(c, text_x, ry + rh / 2.0, line_w, p.px(1.2), 0.0, white(110));
+            p.rect(
+                &sc,
+                local_text_x,
+                local_ry + rh / 2.0,
+                line_w,
+                p.px(1.2),
+                0.0,
+                white(110),
+            );
         }
 
-        regions.push(Region {
-            x: x + p.px(10.0),
-            y: ry,
-            w: (del_cx - p.px(13.0)) - (x + p.px(10.0)),
-            h: rh,
-            action: Action::TodoToggle(idx),
-            vis: None,
-        });
+        if in_view {
+            regions.push(Region {
+                x: vp_x,
+                y: win_ry,
+                w: local_del_cx - p.px(13.0),
+                h: rh,
+                action: Action::TodoToggle(idx),
+                vis: None,
+                center: None,
+            });
+        }
     }
 
-    scrollbar(
+    live.todo_scroll = Some(sc);
+    live.todo_stride = rh;
+    if let Some((thumb, ty)) = scrollbar(
         p,
         c,
         x + w - p.px(10.0),
         list_y + p.px(2.0),
         p.px(2.5),
-        VISIBLE_TODOS as f32 * rh - p.px(4.0),
+        vp_h - p.px(4.0),
         tv.todos.len(),
         VISIBLE_TODOS,
         start,
-    );
+    ) {
+        live.todo_thumb = Some(thumb);
+        live.todo_thumb_y = Some(ty);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2424,6 +2360,7 @@ fn note_card(
     h: f32,
     d: &Data,
     regions: &mut Vec<Region>,
+    live: &mut Live,
 ) {
     card(p, c, x, y, w, h);
     let tv = &d.tasks;
@@ -2476,6 +2413,7 @@ fn note_card(
             h: p.px(24.0),
             action: Action::NoteClear,
             vis: None,
+            center: None,
         });
     }
 
@@ -2488,6 +2426,7 @@ fn note_card(
         h: bh,
         action: Action::NoteFocus,
         vis: None,
+        center: None,
     });
 
     let tx = bx + p.px(10.0);
@@ -2518,22 +2457,22 @@ fn note_card(
     } else {
         tv.note_scroll.min(max_scroll)
     };
-    for (k_vis, (line_idx, line)) in lines
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(VISIBLE_NOTE_LINES)
-        .enumerate()
-    {
-        let ly = by + pad_y + k_vis as f32 * line_h;
+    let vp_h = VISIBLE_NOTE_LINES as f32 * line_h;
+    let Some(sc) = scroll_viewport(&p.comp, c, tx, by + pad_y, max_tw + p.px(6.0), vp_h) else {
+        return;
+    };
+    let from = start.saturating_sub(1);
+    let to = (start + VISIBLE_NOTE_LINES + 1).min(lines.len());
+    for (line_idx, line) in lines.iter().enumerate().take(to).skip(from) {
+        let local_ly = (line_idx as isize - start as isize) as f32 * line_h;
         let line_w = if line.is_empty() {
             0.0
         } else {
             p.text(
-                c,
+                &sc,
                 line,
-                tx,
-                ly,
+                0.0,
+                local_ly,
                 11.5,
                 500,
                 WHITE,
@@ -2545,9 +2484,9 @@ fn note_card(
         };
         if focused && line_idx + 1 == lines.len() {
             p.rect(
-                c,
-                tx + line_w.min(max_tw) + p.px(1.5),
-                ly + p.px(1.5),
+                &sc,
+                line_w.min(max_tw) + p.px(1.5),
+                local_ly + p.px(1.5),
                 p.px(1.5),
                 p.px(13.0),
                 p.px(0.75),
@@ -2561,7 +2500,9 @@ fn note_card(
         }
     }
 
-    scrollbar(
+    live.note_scroll = Some(sc);
+    live.note_stride = line_h;
+    if let Some((thumb, ty)) = scrollbar(
         p,
         c,
         bx + bw - p.px(5.0),
@@ -2571,7 +2512,10 @@ fn note_card(
         lines.len(),
         VISIBLE_NOTE_LINES,
         start,
-    );
+    ) {
+        live.note_thumb = Some(thumb);
+        live.note_thumb_y = Some(ty);
+    }
 }
 
 fn compact_notif(
@@ -2632,6 +2576,7 @@ fn compact_notif(
         h: f.h,
         action: Action::NotifDismissTop,
         vis: group_since(c, n0),
+        center: None,
     });
 
     let mut right_edge = del_cx - p.px(14.0);
@@ -2695,7 +2640,14 @@ fn compact_notif(
     );
 }
 
-fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: &mut Vec<Region>) {
+fn notif_tab(
+    p: &mut Painter,
+    c: &ContainerVisual,
+    f: Frame,
+    d: &Data,
+    regions: &mut Vec<Region>,
+    live: &mut Live,
+) {
     let pad = p.px(14.0);
     let (top, h) = (p.px(48.0), f.h - p.px(48.0) - pad);
     let (x0, w) = (f.x0 + pad, f.w - 2.0 * pad);
@@ -2751,6 +2703,7 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
             h: p.px(24.0),
             action: Action::NotifClear,
             vis: None,
+            center: None,
         });
     }
 
@@ -2799,24 +2752,26 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
     let list_y = top + p.px(32.0);
     let row_w = w - p.px(20.0) - if has_bar { p.px(8.0) } else { 0.0 };
     let (row_h, gap) = (p.px(54.0), p.px(4.0));
+    let stride = row_h + gap;
+    let vp_h = VISIBLE_NOTIFS as f32 * row_h + (VISIBLE_NOTIFS - 1) as f32 * gap;
+    let Some(sc) = scroll_viewport(&p.comp, c, list_x, list_y, row_w, vp_h) else {
+        return;
+    };
     let isz = p.px(28.0);
 
-    for (k_vis, (idx, item)) in nv
-        .items
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(VISIBLE_NOTIFS)
-        .enumerate()
-    {
-        let ry = list_y + k_vis as f32 * (row_h + gap);
-        p.rect(c, list_x, ry, row_w, row_h, p.px(12.0), white(12));
+    let from = start.saturating_sub(1);
+    let to = (start + VISIBLE_NOTIFS + 1).min(nv.items.len());
+    for (idx, item) in nv.items.iter().enumerate().take(to).skip(from) {
+        let local_ry = (idx as isize - start as isize) as f32 * stride;
+        let win_ry = list_y + local_ry;
+        let in_view = idx >= start && idx < start + VISIBLE_NOTIFS;
+        p.rect(&sc, 0.0, local_ry, row_w, row_h, p.px(12.0), white(12));
         if item.notif.unread {
             let dot = p.px(4.5);
             p.rect(
-                c,
-                list_x + p.px(6.5),
-                ry + row_h / 2.0 - dot / 2.0,
+                &sc,
+                p.px(6.5),
+                local_ry + row_h / 2.0 - dot / 2.0,
                 dot,
                 dot,
                 dot / 2.0,
@@ -2829,19 +2784,19 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
             );
         }
 
-        let ix = list_x + p.px(15.0);
-        let iy = ry + (row_h - isz) / 2.0;
+        let local_ix = p.px(15.0);
+        let local_iy = local_ry + (row_h - isz) / 2.0;
         match item.icon {
             Some(s) => {
-                p.image(c, s, ix, iy, isz, isz, p.px(7.0));
+                p.image(&sc, s, local_ix, local_iy, isz, isz, p.px(7.0));
             }
             None => {
-                p.rect(c, ix, iy, isz, isz, p.px(7.0), white(24));
+                p.rect(&sc, local_ix, local_iy, isz, isz, p.px(7.0), white(24));
                 p.sym(
-                    c,
+                    &sc,
                     Sym::Bell,
-                    ix + isz / 2.0,
-                    iy + isz / 2.0,
+                    local_ix + isz / 2.0,
+                    local_iy + isz / 2.0,
                     14.0,
                     WHITE,
                     0.82,
@@ -2849,29 +2804,41 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
             }
         }
 
-        let del_cx = list_x + row_w - p.px(16.0);
-        let del_cy = ry + row_h / 2.0;
-        let n0 = kids(c);
-        p.sym(c, Sym::XCircle, del_cx, del_cy, 13.0, WHITE, 0.48);
-        regions.push(Region {
-            x: del_cx - p.px(12.0),
-            y: ry,
-            w: p.px(24.0),
-            h: row_h,
-            action: Action::NotifDismiss(idx),
-            vis: group_since(c, n0),
-        });
+        let local_del_cx = row_w - p.px(16.0);
+        let local_del_cy = local_ry + row_h / 2.0;
+        let n0 = kids(&sc);
+        p.sym(
+            &sc,
+            Sym::XCircle,
+            local_del_cx,
+            local_del_cy,
+            13.0,
+            WHITE,
+            0.48,
+        );
+        let del_vis = in_view.then(|| group_since(&sc, n0)).flatten();
+        if in_view {
+            regions.push(Region {
+                x: list_x + local_del_cx - p.px(12.0),
+                y: win_ry,
+                w: p.px(24.0),
+                h: row_h,
+                action: Action::NotifDismiss(idx),
+                vis: del_vis,
+                center: Some((local_del_cx, local_del_cy)),
+            });
+        }
 
-        let tx = ix + isz + p.px(10.0);
-        let max_tw = (del_cx - p.px(14.0)) - tx;
+        let local_tx = local_ix + isz + p.px(10.0);
+        let max_tw = (local_del_cx - p.px(14.0)) - local_tx;
         let time_w = if item.notif.time_label.is_empty() {
             0.0
         } else {
             p.text(
-                c,
+                &sc,
                 &item.notif.time_label,
-                tx + max_tw,
-                ry + p.px(5.5),
+                local_tx + max_tw,
+                local_ry + p.px(5.5),
                 10.0,
                 500,
                 WHITE,
@@ -2884,10 +2851,10 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
         let app_max_w = (max_tw - time_w).max(p.px(40.0));
         let app_shown = p.fit(&item.notif.app_name, 10.5, 600, app_max_w);
         p.text(
-            c,
+            &sc,
             &app_shown,
-            tx,
-            ry + p.px(5.0),
+            local_tx,
+            local_ry + p.px(5.0),
             10.5,
             600,
             WHITE,
@@ -2898,10 +2865,10 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
 
         let title_shown = p.fit(&item.notif.title, 12.0, 600, max_tw);
         p.text(
-            c,
+            &sc,
             &title_shown,
-            tx,
-            ry + p.px(19.5),
+            local_tx,
+            local_ry + p.px(19.5),
             12.0,
             600,
             WHITE,
@@ -2913,10 +2880,10 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
         if !item.notif.body.is_empty() {
             let body_shown = p.fit(&item.notif.body, 11.0, 400, max_tw);
             p.text(
-                c,
+                &sc,
                 &body_shown,
-                tx,
-                ry + p.px(35.0),
+                local_tx,
+                local_ry + p.px(35.0),
                 11.0,
                 400,
                 WHITE,
@@ -2927,15 +2894,20 @@ fn notif_tab(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: 
         }
     }
 
-    scrollbar(
+    live.notif_scroll = Some(sc);
+    live.notif_stride = stride;
+    if let Some((thumb, ty)) = scrollbar(
         p,
         c,
         x0 + w - p.px(10.0),
         list_y + p.px(2.0),
         p.px(2.5),
-        VISIBLE_NOTIFS as f32 * row_h + (VISIBLE_NOTIFS - 1) as f32 * gap - p.px(4.0),
+        vp_h - p.px(4.0),
         nv.items.len(),
         VISIBLE_NOTIFS,
         start,
-    );
+    ) {
+        live.notif_thumb = Some(thumb);
+        live.notif_thumb_y = Some(ty);
+    }
 }

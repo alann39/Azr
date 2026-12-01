@@ -1,8 +1,8 @@
 use super::spring;
+use azr_core::lru::LruMap;
 use azr_core::notch::shade;
 use azr_ui::gfx::Gfx;
 use azr_ui::host::Surface;
-use std::collections::HashMap;
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -20,7 +20,7 @@ pub struct Shadow {
     _surface: Surface,
     stage: ContainerVisual,
     sprite: SpriteVisual,
-    brushes: HashMap<(i32, i32, i32), (CompositionBrush, f32, f32)>,
+    brushes: LruMap<(i32, i32, i32), (CompositionBrush, f32, f32)>,
     key: (i32, i32, i32),
     pub pad: f32,
     pub island: f32,
@@ -82,7 +82,7 @@ impl Shadow {
                 _surface: surface,
                 stage,
                 sprite,
-                brushes: HashMap::new(),
+                brushes: LruMap::new(48),
                 key: (0, 0, 0),
                 pad,
                 island: 0.0,
@@ -141,11 +141,24 @@ impl Shadow {
             ng.cast()
         };
         let b = (make().ok()?, s.margin as f32, s.dy as f32);
-        if self.brushes.len() > 16 {
-            self.brushes.clear();
-        }
         self.brushes.insert(key, b.clone());
         Some(b)
+    }
+
+    pub fn prewarm(&mut self, gfx: &Gfx, dpi: f32, round: f32, island: bool) {
+        let blur = 18.0 * dpi;
+        let dy = 4.0 * dpi;
+        for base in [15.0f32, 16.0, 17.0, 18.0, 28.0, 30.0] {
+            let r = base * dpi * round;
+            let _ = self.brush(gfx, r, blur, dy);
+            if island {
+                let ir = (base * dpi).min(36.0 * dpi);
+                let _ = self.brush(gfx, ir, blur, dy);
+            }
+        }
+        if island {
+            let _ = self.brush(gfx, 36.0 * dpi, blur, dy);
+        }
     }
 
     pub fn follow(
