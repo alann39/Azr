@@ -8,6 +8,12 @@ use windows::UI::Color;
 use windows::UI::Composition::{CompositionDrawingSurface, ContainerVisual, SpriteVisual};
 use windows_numerics::Vector3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditTarget {
+    TodoInput,
+    Note,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     PlayPause,
@@ -25,6 +31,20 @@ pub enum Action {
     TimerMinus,
     CalDay(i32),
     SendDone,
+    TodoInput,
+    TodoToggle(usize),
+    TodoDelete(usize),
+    TodoClearDone,
+    NoteFocus,
+    NoteClear,
+}
+
+pub const VISIBLE_TODOS: usize = 3;
+pub const VISIBLE_NOTE_LINES: usize = 6;
+pub const NOTE_TEXT_MAX_W_DP: f32 = 206.0;
+
+pub fn tasks_split_x(x0: f32, dpi: f32) -> f32 {
+    x0 + (14.0 + 314.0 + 5.0) * dpi
 }
 
 pub struct Region {
@@ -90,6 +110,16 @@ pub struct Data<'a> {
     pub cal: CalView<'a>,
     pub send: Option<SendView<'a>>,
     pub send_zone: bool,
+    pub tasks: TasksView<'a>,
+}
+
+pub struct TasksView<'a> {
+    pub todos: &'a [azr_core::notch::notes::Todo],
+    pub draft: &'a str,
+    pub note: &'a str,
+    pub editing: Option<EditTarget>,
+    pub todo_scroll: usize,
+    pub note_scroll: usize,
 }
 
 pub struct SendView<'a> {
@@ -198,6 +228,7 @@ pub fn draw(
                 Tab::Shelf if d.shelf.is_empty() => shelf_empty(p, c, f),
                 Tab::Shelf => shelf_tab(p, c, f, d, regions),
                 Tab::Timer => timer(p, c, f, d, regions),
+                Tab::Tasks => tasks(p, c, f, d, regions),
             }
         }
         View::Drop => drop_zones(p, c, f, d, regions),
@@ -1917,4 +1948,531 @@ fn calendar_card(
             maxw + p.px(4.0),
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn focus_box(
+    p: &Painter,
+    c: &ContainerVisual,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    focused: bool,
+    accent: [u8; 3],
+) {
+    if focused {
+        let b = p.px(1.5);
+        p.rect(
+            c,
+            x - b,
+            y - b,
+            w + 2.0 * b,
+            h + 2.0 * b,
+            r + b,
+            Color {
+                A: 215,
+                R: accent[0],
+                G: accent[1],
+                B: accent[2],
+            },
+        );
+        p.rect(
+            c,
+            x,
+            y,
+            w,
+            h,
+            r,
+            Color {
+                A: 240,
+                R: 18,
+                G: 18,
+                B: 22,
+            },
+        );
+    } else {
+        p.rect(c, x, y, w, h, r, white(20));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scrollbar(
+    p: &Painter,
+    c: &ContainerVisual,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    total: usize,
+    visible: usize,
+    start: usize,
+) {
+    if total <= visible {
+        return;
+    }
+    let max_scroll = total - visible;
+    let thumb_h = (visible as f32 / total as f32 * h).max(p.px(14.0)).min(h);
+    let frac = start.min(max_scroll) as f32 / max_scroll as f32;
+    p.rect(c, x, y, w, h, w / 2.0, white(20));
+    p.rect(
+        c,
+        x,
+        y + frac * (h - thumb_h),
+        w,
+        thumb_h,
+        w / 2.0,
+        white(95),
+    );
+}
+
+fn tasks(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data, regions: &mut Vec<Region>) {
+    let (pad, gap) = (p.px(14.0), p.px(10.0));
+    let (top, h) = (p.px(48.0), f.h - p.px(48.0) - pad);
+    let lw = p.px(314.0);
+    let rw = f.w - 2.0 * pad - lw - gap;
+    todo_card(p, c, f.x0 + pad, top, lw, h, d, regions);
+    note_card(p, c, f.x0 + pad + lw + gap, top, rw, h, d, regions);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn todo_card(
+    p: &mut Painter,
+    c: &ContainerVisual,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    d: &Data,
+    regions: &mut Vec<Region>,
+) {
+    card(p, c, x, y, w, h);
+    let tv = &d.tasks;
+    let accent = crate::prefs::accent();
+    let title = tr("To-Do");
+    let title_w = p.measure(title, 12.0, 600);
+    p.text(
+        c,
+        title,
+        x + p.px(14.0),
+        y + p.px(7.0),
+        12.0,
+        600,
+        WHITE,
+        0.95,
+        Anchor::Left,
+        p.px(120.0),
+    );
+    if !tv.todos.is_empty() {
+        let pending = tv.todos.iter().filter(|t| !t.done).count();
+        p.text(
+            c,
+            &format!("{pending}/{}", tv.todos.len()),
+            x + p.px(14.0) + title_w + p.px(8.0),
+            y + p.px(8.5),
+            10.5,
+            600,
+            WHITE,
+            0.5,
+            Anchor::Left,
+            p.px(60.0),
+        );
+    }
+
+    let focused = tv.editing == Some(EditTarget::TodoInput);
+    let done_count = tv.todos.iter().filter(|t| t.done).count();
+    if done_count > 0 {
+        let lbl = tr("Clear done");
+        let cw = p.measure(lbl, 11.0, 600) + p.px(4.0);
+        p.text(
+            c,
+            lbl,
+            x + w - p.px(14.0),
+            y + p.px(8.0),
+            11.0,
+            600,
+            accent,
+            0.95,
+            Anchor::Right,
+            cw + p.px(4.0),
+        );
+        regions.push(Region {
+            x: x + w - p.px(14.0) - cw - p.px(6.0),
+            y: y + p.px(2.0),
+            w: cw + p.px(12.0),
+            h: p.px(24.0),
+            action: Action::TodoClearDone,
+            vis: None,
+        });
+    } else if focused {
+        p.text(
+            c,
+            tr("Enter to add"),
+            x + w - p.px(14.0),
+            y + p.px(8.5),
+            10.5,
+            500,
+            WHITE,
+            0.45,
+            Anchor::Right,
+            p.px(120.0),
+        );
+    }
+
+    let (ix, iy, iw, ih) = (x + p.px(10.0), y + p.px(31.0), w - p.px(20.0), p.px(26.0));
+    focus_box(p, c, ix, iy, iw, ih, p.px(9.0), focused, accent);
+    p.sym(
+        c,
+        Sym::Plus,
+        ix + p.px(13.0),
+        iy + ih / 2.0,
+        11.0,
+        WHITE,
+        if focused { 0.9 } else { 0.55 },
+    );
+    let tx = ix + p.px(24.0);
+    let max_tw = iw - p.px(34.0);
+    let th = p.px(11.5) * 1.3;
+    let ty = iy + ih / 2.0 - th / 2.0;
+    let caret_dx = if tv.draft.is_empty() {
+        p.text(
+            c,
+            tr("Add a task\u{2026}"),
+            tx,
+            ty,
+            11.5,
+            500,
+            WHITE,
+            if focused { 0.35 } else { 0.5 },
+            Anchor::Left,
+            max_tw,
+        );
+        0.0
+    } else {
+        let shown = azr_core::notch::notes::tail_fit(tv.draft, max_tw, |s| p.measure(s, 11.5, 500));
+        p.text(
+            c,
+            &shown,
+            tx,
+            ty,
+            11.5,
+            500,
+            WHITE,
+            0.95,
+            Anchor::Left,
+            max_tw + p.px(2.0),
+        );
+        p.measure(&shown, 11.5, 500)
+    };
+    if focused {
+        p.rect(
+            c,
+            tx + caret_dx.min(max_tw) + p.px(1.5),
+            iy + p.px(6.0),
+            p.px(1.5),
+            p.px(14.0),
+            p.px(0.75),
+            Color {
+                A: 255,
+                R: accent[0],
+                G: accent[1],
+                B: accent[2],
+            },
+        );
+    }
+    regions.push(Region {
+        x: ix,
+        y: iy,
+        w: iw,
+        h: ih,
+        action: Action::TodoInput,
+        vis: None,
+    });
+
+    let (list_y, rh) = (y + p.px(63.0), p.px(27.0));
+    if tv.todos.is_empty() {
+        p.text(
+            c,
+            tr("No tasks yet"),
+            x + w / 2.0,
+            list_y + p.px(32.0),
+            12.0,
+            500,
+            WHITE,
+            0.45,
+            Anchor::Center,
+            iw,
+        );
+        return;
+    }
+
+    let max_scroll = tv.todos.len().saturating_sub(VISIBLE_TODOS);
+    let start = tv.todo_scroll.min(max_scroll);
+    let has_bar = tv.todos.len() > VISIBLE_TODOS;
+    let row_w = if has_bar { iw - p.px(8.0) } else { iw };
+    let cb = p.px(15.0);
+    let row_th = p.px(12.0) * 1.3;
+
+    for (k_vis, (idx, item)) in tv
+        .todos
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_TODOS)
+        .enumerate()
+    {
+        let ry = list_y + k_vis as f32 * rh;
+        let cx = x + p.px(14.0);
+        let cy = ry + (rh - cb) / 2.0;
+        if item.done {
+            p.rect(
+                c,
+                cx,
+                cy,
+                cb,
+                cb,
+                p.px(4.5),
+                Color {
+                    A: 235,
+                    R: GREEN[0],
+                    G: GREEN[1],
+                    B: GREEN[2],
+                },
+            );
+            p.sym(c, Sym::Check, cx + cb / 2.0, cy + cb / 2.0, 9.5, WHITE, 1.0);
+        } else {
+            let t = p.px(1.5);
+            p.rect(c, cx, cy, cb, cb, p.px(4.5), white(95));
+            p.rect(
+                c,
+                cx + t,
+                cy + t,
+                cb - 2.0 * t,
+                cb - 2.0 * t,
+                p.px(3.2),
+                Color {
+                    A: 245,
+                    R: 22,
+                    G: 22,
+                    B: 26,
+                },
+            );
+        }
+
+        let del_cx = x + p.px(10.0) + row_w - p.px(14.0);
+        let del_cy = ry + rh / 2.0;
+        let n0 = kids(c);
+        p.sym(c, Sym::XCircle, del_cx, del_cy, 13.0, WHITE, 0.45);
+        regions.push(Region {
+            x: del_cx - p.px(12.0),
+            y: ry,
+            w: p.px(24.0),
+            h: rh,
+            action: Action::TodoDelete(idx),
+            vis: group_since(c, n0),
+        });
+
+        let text_x = x + p.px(36.0);
+        let max_text_w = (del_cx - p.px(14.0)) - text_x;
+        let weight = if item.done { 400 } else { 500 };
+        let shown = p.fit(&item.text, 12.0, weight, max_text_w);
+        p.text(
+            c,
+            &shown,
+            text_x,
+            ry + rh / 2.0 - row_th / 2.0,
+            12.0,
+            weight,
+            WHITE,
+            if item.done { 0.42 } else { 0.92 },
+            Anchor::Left,
+            max_text_w + p.px(2.0),
+        );
+        if item.done && !shown.is_empty() {
+            let line_w = p.measure(&shown, 12.0, weight).min(max_text_w);
+            p.rect(c, text_x, ry + rh / 2.0, line_w, p.px(1.2), 0.0, white(110));
+        }
+
+        regions.push(Region {
+            x: x + p.px(10.0),
+            y: ry,
+            w: (del_cx - p.px(13.0)) - (x + p.px(10.0)),
+            h: rh,
+            action: Action::TodoToggle(idx),
+            vis: None,
+        });
+    }
+
+    scrollbar(
+        p,
+        c,
+        x + w - p.px(10.0),
+        list_y + p.px(2.0),
+        p.px(2.5),
+        VISIBLE_TODOS as f32 * rh - p.px(4.0),
+        tv.todos.len(),
+        VISIBLE_TODOS,
+        start,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn note_card(
+    p: &mut Painter,
+    c: &ContainerVisual,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    d: &Data,
+    regions: &mut Vec<Region>,
+) {
+    card(p, c, x, y, w, h);
+    let tv = &d.tasks;
+    let accent = crate::prefs::accent();
+    let focused = tv.editing == Some(EditTarget::Note);
+    p.text(
+        c,
+        tr("Notes"),
+        x + p.px(14.0),
+        y + p.px(7.0),
+        12.0,
+        600,
+        WHITE,
+        0.95,
+        Anchor::Left,
+        p.px(100.0),
+    );
+    if focused {
+        p.text(
+            c,
+            tr("Esc to finish"),
+            x + w - p.px(14.0),
+            y + p.px(8.5),
+            10.5,
+            600,
+            accent,
+            0.9,
+            Anchor::Right,
+            p.px(120.0),
+        );
+    } else if !tv.note.is_empty() {
+        let lbl = tr("Clear");
+        let cw = p.measure(lbl, 11.0, 600) + p.px(4.0);
+        p.text(
+            c,
+            lbl,
+            x + w - p.px(14.0),
+            y + p.px(8.0),
+            11.0,
+            600,
+            accent,
+            0.95,
+            Anchor::Right,
+            cw + p.px(4.0),
+        );
+        regions.push(Region {
+            x: x + w - p.px(14.0) - cw - p.px(6.0),
+            y: y + p.px(2.0),
+            w: cw + p.px(12.0),
+            h: p.px(24.0),
+            action: Action::NoteClear,
+            vis: None,
+        });
+    }
+
+    let (bx, by, bw, bh) = (x + p.px(10.0), y + p.px(31.0), w - p.px(20.0), p.px(109.0));
+    focus_box(p, c, bx, by, bw, bh, p.px(10.0), focused, accent);
+    regions.push(Region {
+        x: bx,
+        y: by,
+        w: bw,
+        h: bh,
+        action: Action::NoteFocus,
+        vis: None,
+    });
+
+    let tx = bx + p.px(10.0);
+    let max_tw = p.px(NOTE_TEXT_MAX_W_DP);
+    let pad_y = p.px(8.0);
+    let line_h = p.px(15.5);
+
+    if tv.note.is_empty() && !focused {
+        p.text(
+            c,
+            tr("Write a note\u{2026}"),
+            tx,
+            by + pad_y,
+            11.5,
+            500,
+            WHITE,
+            0.45,
+            Anchor::Left,
+            max_tw,
+        );
+        return;
+    }
+
+    let lines = azr_core::notch::notes::wrap_note(tv.note, max_tw, |s| p.measure(s, 11.5, 500));
+    let max_scroll = lines.len().saturating_sub(VISIBLE_NOTE_LINES);
+    let start = if focused {
+        max_scroll
+    } else {
+        tv.note_scroll.min(max_scroll)
+    };
+    for (k_vis, (line_idx, line)) in lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(VISIBLE_NOTE_LINES)
+        .enumerate()
+    {
+        let ly = by + pad_y + k_vis as f32 * line_h;
+        let line_w = if line.is_empty() {
+            0.0
+        } else {
+            p.text(
+                c,
+                line,
+                tx,
+                ly,
+                11.5,
+                500,
+                WHITE,
+                0.92,
+                Anchor::Left,
+                max_tw + p.px(4.0),
+            );
+            p.measure(line, 11.5, 500)
+        };
+        if focused && line_idx + 1 == lines.len() {
+            p.rect(
+                c,
+                tx + line_w.min(max_tw) + p.px(1.5),
+                ly + p.px(1.5),
+                p.px(1.5),
+                p.px(13.0),
+                p.px(0.75),
+                Color {
+                    A: 255,
+                    R: accent[0],
+                    G: accent[1],
+                    B: accent[2],
+                },
+            );
+        }
+    }
+
+    scrollbar(
+        p,
+        c,
+        bx + bw - p.px(5.0),
+        by + p.px(6.0),
+        p.px(2.5),
+        bh - p.px(12.0),
+        lines.len(),
+        VISIBLE_NOTE_LINES,
+        start,
+    );
 }

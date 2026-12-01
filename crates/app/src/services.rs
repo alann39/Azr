@@ -54,6 +54,16 @@ pub fn toggle_mute() {
     }
 }
 
+pub fn step_volume(up: bool) {
+    if let Some(tx) = AUDIO.get() {
+        let _ = tx.send(if up {
+            audio::Cmd::StepUp
+        } else {
+            audio::Cmd::StepDown
+        });
+    }
+}
+
 pub fn set_brightness(frac: f32) {
     if let Some(tx) = BRIGHT.get() {
         let _ = tx.send(brightness::Cmd::Set(

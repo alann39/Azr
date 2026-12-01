@@ -3,16 +3,18 @@ pub enum Tab {
     Play,
     Shelf,
     Timer,
+    Tasks,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Play, Tab::Shelf, Tab::Timer];
+    pub const ALL: [Tab; 4] = [Tab::Play, Tab::Shelf, Tab::Timer, Tab::Tasks];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Play => "Play",
             Tab::Shelf => "Shelf",
             Tab::Timer => "Timer",
+            Tab::Tasks => "Tasks",
         }
     }
 }
@@ -170,7 +172,7 @@ pub fn size(l: Look, dpi: f32) -> Size {
         View::Compact(Activity::Download) => (300.0, 36.0, 18.0),
         View::Compact(Activity::Player) => (540.0, 100.0, 30.0),
         View::Compact(_) => (292.0, 30.0, 15.0),
-        View::Open(Tab::Play) => (600.0, 214.0, 28.0),
+        View::Open(Tab::Play | Tab::Tasks) => (600.0, 214.0, 28.0),
         View::Open(_) => (600.0, 176.0, 28.0),
         View::Drop => (520.0, 120.0, 28.0),
     };
@@ -454,6 +456,21 @@ mod tests {
         for t in Tab::ALL {
             assert_eq!(size(look(Mode::Open(t), None), 1.0).w, 600.0);
         }
+        assert_eq!(Tab::Tasks.title(), "Tasks");
+        assert_eq!(
+            step(
+                Mode::Open(Tab::Play),
+                Event::SelectTab(Tab::Tasks),
+                OpenOn::Hover,
+                true
+            ),
+            Mode::Open(Tab::Tasks)
+        );
+        let tasks_sz = size(look(Mode::Open(Tab::Tasks), None), 1.0);
+        assert_eq!(
+            (tasks_sz.w, tasks_sz.h, tasks_sz.radius),
+            (600.0, 214.0, 28.0)
+        );
         let b = size(look(Mode::Open(Tab::Play), None), 1.5);
         assert_eq!((b.w, b.radius), (900.0, 42.0));
     }

@@ -5,6 +5,7 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LMENU, VK_MENU, VK_RMENU, VK_SHIFT, VK_TAB,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -12,6 +13,9 @@ const WM_CYCLE: u32 = WM_APP + 125;
 const WM_OVERVIEW: u32 = WM_APP + 126;
 const WM_TASK_MANAGER: u32 = WM_APP + 127;
 const WM_OVERVIEW_ACCEPT: u32 = WM_APP + 128;
+const WM_VOL_UP: u32 = WM_APP + 129;
+const WM_VOL_DOWN: u32 = WM_APP + 130;
+const WM_VOL_MUTE: u32 = WM_APP + 131;
 const T_TASK_MANAGER: usize = 1;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
@@ -22,6 +26,11 @@ static ALT_SWITCHING: AtomicBool = AtomicBool::new(false);
 static ALT_DOCK: AtomicBool = AtomicBool::new(false);
 static TAB_HELD: AtomicBool = AtomicBool::new(false);
 static CYCLE_HELD: AtomicBool = AtomicBool::new(false);
+static VOL_SWALLOWED: [AtomicBool; 3] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
 
 pub fn init() -> windows_core::Result<()> {
     unsafe {
@@ -85,6 +94,27 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             return LRESULT(1);
         }
 
+        if !key.flags.contains(LLKHF_INJECTED) {
+            let vol = match vk {
+                v if v == VK_VOLUME_MUTE.0 => Some((0usize, WM_VOL_MUTE)),
+                v if v == VK_VOLUME_DOWN.0 => Some((1, WM_VOL_DOWN)),
+                v if v == VK_VOLUME_UP.0 => Some((2, WM_VOL_UP)),
+                _ => None,
+            };
+            if let Some((idx, msg)) = vol {
+                if down && !alt && !ctrl && crate::hud::intercepts_volume_keys() {
+                    let was_held = VOL_SWALLOWED[idx].swap(true, Ordering::Relaxed);
+                    if idx != 0 || !was_held {
+                        let _ = PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(1);
+                }
+                if !down && VOL_SWALLOWED[idx].swap(false, Ordering::Relaxed) {
+                    return LRESULT(1);
+                }
+            }
+        }
+
         if vk == VK_ESCAPE.0 && ctrl && shift && down {
             // Windows handles the original shortcut. Recover an existing hidden window afterwards.
             let _ = PostMessageW(Some(target), WM_TASK_MANAGER, WPARAM(0), LPARAM(0));
@@ -144,6 +174,9 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_CYCLE => crate::macshortcuts::cycle(wp.0 != 0),
         WM_OVERVIEW => crate::mission::step_switch(wp.0 != 0),
         WM_OVERVIEW_ACCEPT => crate::mission::accept_alt_tab(),
+        WM_VOL_UP => crate::services::step_volume(true),
+        WM_VOL_DOWN => crate::services::step_volume(false),
+        WM_VOL_MUTE => crate::services::toggle_mute(),
         WM_TASK_MANAGER => {
             SetTimer(Some(hwnd), T_TASK_MANAGER, 350, None);
         }

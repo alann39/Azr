@@ -596,6 +596,15 @@ const VI: &[(&str, &str)] = &[
     ("Copy path", "Sao chép đường dẫn"),
     ("Remove from Shelf", "Bỏ khỏi kệ tệp"),
     ("Copy to folder", "Sao chép vào thư mục"),
+    ("Tasks", "Việc"),
+    ("To-Do", "Việc cần làm"),
+    ("Notes", "Ghi chú"),
+    ("Add a task\u{2026}", "Thêm việc mới\u{2026}"),
+    ("No tasks yet", "Chưa có việc nào"),
+    ("Clear done", "Xóa đã xong"),
+    ("Write a note\u{2026}", "Viết ghi chú nhanh\u{2026}"),
+    ("Enter to add", "Enter để thêm"),
+    ("Esc to finish", "Esc để xong"),
 ];
 pub fn is_known(src: &str) -> bool {
     VI.iter().any(|(k, _)| *k == src)

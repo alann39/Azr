@@ -64,7 +64,14 @@ pub enum Cmd {
     SetLevel(f32),
     SetMuted(bool),
     ToggleMute,
+    StepUp,
+    StepDown,
     Refresh,
+}
+
+fn step_scalar(cur: f32, up: bool) -> f32 {
+    let delta = if up { 1.0 } else { -1.0 };
+    (((cur.clamp(0.0, 1.0) * 50.0).round() + delta).clamp(0.0, 50.0)) / 50.0
 }
 
 pub struct Audio {
@@ -211,8 +218,37 @@ pub fn spawn(notify: impl Fn() + Send + Sync + 'static) -> Audio {
                         let _ = a.ep.SetMute(!now, std::ptr::null());
                     }
                 }
+                Cmd::StepUp | Cmd::StepDown => {
+                    if let Some(a) = &at {
+                        let up = matches!(cmd, Cmd::StepUp);
+                        if let Ok(cur) = a.ep.GetMasterVolumeLevelScalar() {
+                            let next = step_scalar(cur, up);
+                            let _ = a.ep.SetMasterVolumeLevelScalar(next, std::ptr::null());
+                            if up && MUTED.load(Ordering::Relaxed) {
+                                let _ = a.ep.SetMute(false, std::ptr::null());
+                            }
+                        }
+                    }
+                }
             }
         }
     });
     Audio { commands: tx }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_scalar;
+
+    #[test]
+    fn volume_steps_in_two_percent_increments_and_clamps() {
+        assert!((step_scalar(0.0, true) - 0.02).abs() < 1e-6);
+        assert!((step_scalar(0.0, false) - 0.0).abs() < 1e-6);
+        assert!((step_scalar(0.5, true) - 0.52).abs() < 1e-6);
+        assert!((step_scalar(0.5, false) - 0.48).abs() < 1e-6);
+        assert!((step_scalar(1.0, true) - 1.0).abs() < 1e-6);
+        assert!((step_scalar(1.0, false) - 0.98).abs() < 1e-6);
+        assert!((step_scalar(-0.2, false) - 0.0).abs() < 1e-6);
+        assert!((step_scalar(1.3, true) - 1.0).abs() < 1e-6);
+    }
 }

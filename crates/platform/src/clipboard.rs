@@ -188,6 +188,11 @@ pub fn shutdown() {
     }
 }
 
+pub fn read_current_text() -> Option<String> {
+    let hwnd = HWND(HWND_LISTENER.load(Ordering::Relaxed) as *mut _);
+    unsafe { read_text(hwnd) }
+}
+
 pub fn copy_text(text: &str) -> bool {
     unsafe {
         let hwnd = HWND(HWND_LISTENER.load(Ordering::Relaxed) as *mut _);

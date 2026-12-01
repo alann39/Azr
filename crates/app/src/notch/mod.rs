@@ -220,6 +220,21 @@ fn win_size(dpi: f32, screen_w: i32) -> (i32, i32) {
     )
 }
 
+fn notes_path() -> std::path::PathBuf {
+    crate::paths::config_dir().join("notch_notes.txt")
+}
+
+fn load_notes() -> azr_core::notch::notes::Workspace {
+    match std::fs::read_to_string(notes_path()) {
+        Ok(text) => azr_core::notch::notes::Workspace::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => {
+            log::line("notch", &format!("catatan gagal dibaca: {e}"));
+            Default::default()
+        }
+    }
+}
+
 pub struct Notch {
     hwnd: HWND,
     paint: Painter,
@@ -302,6 +317,14 @@ pub struct Notch {
     strip: Option<Strip>,
     tier: Tier,
     glass_override: Option<Tier>,
+
+    notes: azr_core::notch::notes::Workspace,
+    todo_draft: String,
+    editing: Option<views::EditTarget>,
+    prev_fg: isize,
+    todo_scroll: usize,
+    note_scroll: usize,
+    pending_surrogate: Option<u16>,
 }
 
 impl Notch {
@@ -460,6 +483,13 @@ impl Notch {
                 strip: None,
                 tier,
                 glass_override: opts.glass,
+                notes: load_notes(),
+                todo_draft: String::new(),
+                editing: None,
+                prev_fg: 0,
+                todo_scroll: 0,
+                note_scroll: 0,
+                pending_surrogate: None,
             });
             n.refresh();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(n) as isize);
@@ -885,6 +915,9 @@ impl Notch {
         if !matches!(new.view, View::Open(_)) {
             self.cal_sel = 0;
         }
+        if new.view != View::Open(Tab::Tasks) {
+            let _ = self.end_edit(false);
+        }
         let animate = crate::prefs::get().anim;
         let springy = (!first && animate).then(|| Self::springs(old, new));
         if !animate {
@@ -1115,6 +1148,14 @@ impl Notch {
             cal,
             send,
             send_zone: crate::prefs::get().notch_send,
+            tasks: views::TasksView {
+                todos: self.notes.todos(),
+                draft: &self.todo_draft,
+                note: self.notes.note(),
+                editing: self.editing,
+                todo_scroll: self.todo_scroll,
+                note_scroll: self.note_scroll,
+            },
         };
         views::draw(
             &mut self.paint,
@@ -1747,7 +1788,10 @@ impl Notch {
         self.on_hover(-1.0, -1.0);
         self.tracking = false;
         kill(self.hwnd, T_DWELL);
-        if self.seek_drag.is_some() || self.menu.as_ref().is_some_and(|m| m.is_open()) {
+        if self.seek_drag.is_some()
+            || self.menu.as_ref().is_some_and(|m| m.is_open())
+            || self.editing.is_some()
+        {
             return;
         }
         if matches!(self.mode, Mode::Open(_)) {
@@ -1767,26 +1811,283 @@ impl Notch {
             })
     }
 
-    fn cursor_on_media_button(&self) -> bool {
+    fn cursor_client(&self) -> Option<(f32, f32)> {
         let mut pt = windows::Win32::Foundation::POINT::default();
         unsafe {
-            if GetCursorPos(&mut pt).is_err() {
-                return false;
-            }
+            GetCursorPos(&mut pt).ok()?;
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
         }
-        self.on_media_button(pt.x as f32, pt.y as f32)
+        let gap = f32::from_bits(ISLAND_GAP.load(std::sync::atomic::Ordering::Relaxed));
+        Some((pt.x as f32, pt.y as f32 - gap))
     }
 
-    fn on_click(&mut self, x: f32, y: f32) {
+    fn cursor_on_media_button(&self) -> bool {
+        self.cursor_client()
+            .is_some_and(|(x, y)| self.on_media_button(x, y))
+    }
+
+    fn save_notes(&self) {
+        let dir = crate::paths::config_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            log::line("notch", &format!("folder catatan gagal dibuat: {e}"));
+            return;
+        }
+        if let Err(e) = std::fs::write(notes_path(), self.notes.serialize()) {
+            log::line("notch", &format!("catatan gagal disimpan: {e}"));
+        }
+    }
+
+    fn set_activatable(&self, on: bool) {
+        unsafe {
+            let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            let next = if on {
+                ex & !WS_EX_NOACTIVATE.0
+            } else {
+                ex | WS_EX_NOACTIVATE.0
+            };
+            if next != ex {
+                let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32);
+            }
+        }
+    }
+
+    fn clamp_todo_scroll(&mut self) {
+        let max = self
+            .notes
+            .todos()
+            .len()
+            .saturating_sub(views::VISIBLE_TODOS);
+        self.todo_scroll = self.todo_scroll.min(max);
+    }
+
+    fn note_line_count(&self) -> usize {
+        let max_w = self.paint.px(views::NOTE_TEXT_MAX_W_DP);
+        azr_core::notch::notes::wrap_note(self.notes.note(), max_w, |s| {
+            self.paint.measure(s, 11.5, 500)
+        })
+        .len()
+    }
+
+    fn begin_edit(&mut self, target: views::EditTarget) -> bool {
+        let fg = azr_platform::wins::focus::foreground();
+        if fg != 0 && !crate::topmost::is_own_window(fg) {
+            self.prev_fg = fg;
+        }
+        self.editing = Some(target);
+        self.pending_surrogate = None;
+        self.set_activatable(true);
+        self.render();
+        true
+    }
+
+    fn end_edit(&mut self, restore_fg: bool) -> Option<isize> {
+        if self.editing.take().is_none() {
+            return None;
+        }
+        self.pending_surrogate = None;
+        self.set_activatable(false);
+        let max_note = self
+            .note_line_count()
+            .saturating_sub(views::VISIBLE_NOTE_LINES);
+        self.note_scroll = self.note_scroll.min(max_note);
+        self.save_notes();
+        self.render();
+        if restore_fg {
+            let fg = std::mem::take(&mut self.prev_fg);
+            (fg != 0 && azr_platform::wins::focus::is_alive(fg)).then_some(fg)
+        } else {
+            self.prev_fg = 0;
+            None
+        }
+    }
+
+    fn ctrl_down() -> bool {
+        unsafe {
+            (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+            ) as u16
+                & 0x8000)
+                != 0
+        }
+    }
+
+    fn on_char(&mut self, code_unit: u32) {
+        let Some(target) = self.editing else {
+            self.pending_surrogate = None;
+            return;
+        };
+        if Self::ctrl_down() {
+            return;
+        }
+        let u16_unit = code_unit as u16;
+        let ch = if (0xD800..=0xDBFF).contains(&u16_unit) {
+            self.pending_surrogate = Some(u16_unit);
+            return;
+        } else if (0xDC00..=0xDFFF).contains(&u16_unit) {
+            let Some(hi) = self.pending_surrogate.take() else {
+                return;
+            };
+            let Some(Ok(c)) = char::decode_utf16([hi, u16_unit]).next() else {
+                return;
+            };
+            c
+        } else {
+            self.pending_surrogate = None;
+            if code_unit < 32 || code_unit == 127 {
+                return;
+            }
+            let Some(c) = char::from_u32(code_unit) else {
+                return;
+            };
+            c
+        };
+        if ch.is_control() {
+            return;
+        }
+        match target {
+            views::EditTarget::TodoInput => {
+                if self.todo_draft.chars().count() < azr_core::notch::notes::MAX_TODO_CHARS {
+                    self.todo_draft.push(ch);
+                    self.render();
+                }
+            }
+            views::EditTarget::Note => {
+                if self.notes.push_note_char(ch) {
+                    self.note_scroll = self
+                        .note_line_count()
+                        .saturating_sub(views::VISIBLE_NOTE_LINES);
+                    self.save_notes();
+                    self.render();
+                }
+            }
+        }
+    }
+
+    fn on_keydown(&mut self, vk: u16) -> Option<isize> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE, VK_RETURN};
+        let Some(target) = self.editing else {
+            if vk == VK_ESCAPE.0 && matches!(self.mode, Mode::Open(_)) {
+                self.dispatch(Event::Escape);
+            }
+            return None;
+        };
+        let ctrl = Self::ctrl_down();
+        if vk == VK_ESCAPE.0 {
+            return self.end_edit(true);
+        }
+        if vk == VK_RETURN.0 {
+            match target {
+                views::EditTarget::TodoInput => {
+                    let draft = std::mem::take(&mut self.todo_draft);
+                    if self.notes.add_todo(&draft) {
+                        self.todo_scroll = 0;
+                        self.save_notes();
+                        self.render();
+                    } else {
+                        return self.end_edit(true);
+                    }
+                }
+                views::EditTarget::Note => {
+                    if self.notes.push_note_char('\n') {
+                        self.note_scroll = self
+                            .note_line_count()
+                            .saturating_sub(views::VISIBLE_NOTE_LINES);
+                        self.save_notes();
+                        self.render();
+                    }
+                }
+            }
+            return None;
+        }
+        if vk == VK_BACK.0 {
+            let changed = match target {
+                views::EditTarget::TodoInput => {
+                    if ctrl {
+                        azr_core::notch::notes::pop_last_word(&mut self.todo_draft)
+                    } else {
+                        self.todo_draft.pop().is_some()
+                    }
+                }
+                views::EditTarget::Note => {
+                    let ok = if ctrl {
+                        self.notes.pop_note_word()
+                    } else {
+                        self.notes.pop_note_char()
+                    };
+                    if ok {
+                        self.note_scroll = self
+                            .note_line_count()
+                            .saturating_sub(views::VISIBLE_NOTE_LINES);
+                        self.save_notes();
+                    }
+                    ok
+                }
+            };
+            if changed {
+                self.render();
+            }
+            return None;
+        }
+        if ctrl && vk == 0x56 {
+            if let Some(clip) = azr_platform::clipboard::read_current_text() {
+                match target {
+                    views::EditTarget::TodoInput => {
+                        let space_left = azr_core::notch::notes::MAX_TODO_CHARS
+                            .saturating_sub(self.todo_draft.chars().count());
+                        let clean = azr_core::notch::notes::clean_single_line(&clip, space_left);
+                        if !clean.is_empty() {
+                            if !self.todo_draft.is_empty()
+                                && !self.todo_draft.ends_with(' ')
+                                && space_left > clean.chars().count()
+                            {
+                                self.todo_draft.push(' ');
+                            }
+                            self.todo_draft.push_str(&clean);
+                            self.render();
+                        }
+                    }
+                    views::EditTarget::Note => {
+                        if self.notes.append_note(&clip) {
+                            self.note_scroll = self
+                                .note_line_count()
+                                .saturating_sub(views::VISIBLE_NOTE_LINES);
+                            self.save_notes();
+                            self.render();
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if ctrl && vk == 0x43 {
+            let text = match target {
+                views::EditTarget::TodoInput => self.todo_draft.as_str(),
+                views::EditTarget::Note => self.notes.note(),
+            };
+            if !text.is_empty() {
+                let _ = azr_platform::clipboard::copy_text(text);
+            }
+        }
+        None
+    }
+
+    fn on_click(&mut self, x: f32, y: f32) -> bool {
         if !matches!(self.mode, Mode::Open(_)) && !self.on_media_button(x, y) {
             kill(self.hwnd, T_DWELL);
             self.dispatch(Event::Click);
-            return;
+            return false;
         }
         let Some(a) = self.regions.iter().find(|r| r.hit(x, y)).map(|r| r.action) else {
-            return;
+            return false;
         };
+        match a {
+            Action::TodoInput => return self.begin_edit(views::EditTarget::TodoInput),
+            Action::NoteFocus => return self.begin_edit(views::EditTarget::Note),
+            _ if self.editing.is_some() => {
+                let _ = self.end_edit(false);
+            }
+            _ => {}
+        }
         let now = self.now_ms();
         match a {
             Action::PlayPause => {
@@ -1798,7 +2099,7 @@ impl Notch {
             Action::Prev => {
                 let _ = self.media.commands.send(Command::Prev);
             }
-            Action::Seek(..) | Action::Zone(_) => {}
+            Action::Seek(..) | Action::Zone(_) | Action::TodoInput | Action::NoteFocus => {}
             Action::ShelfItem(i) => {
                 if let Some(it) = self.shelf.items().get(i) {
                     azr_platform::launch::open(&it.path);
@@ -1838,10 +2139,78 @@ impl Notch {
                 self.cal_sel = (self.cal_sel + n).clamp(-3650, 3650);
                 self.render();
             }
+            Action::TodoToggle(i) => {
+                if self.notes.toggle_todo(i) {
+                    self.save_notes();
+                    self.render();
+                }
+            }
+            Action::TodoDelete(i) => {
+                if self.notes.remove_todo(i) {
+                    self.clamp_todo_scroll();
+                    self.save_notes();
+                    self.render();
+                }
+            }
+            Action::TodoClearDone => {
+                if self.notes.clear_done() {
+                    self.clamp_todo_scroll();
+                    self.save_notes();
+                    self.render();
+                }
+            }
+            Action::NoteClear => {
+                if self.notes.clear_note() {
+                    self.note_scroll = 0;
+                    self.save_notes();
+                    self.render();
+                }
+            }
         }
+        false
     }
 
     fn on_wheel(&mut self, delta: i16) {
+        if self.mode == Mode::Open(Tab::Tasks) {
+            if let Some((cx, cy)) = self.cursor_client() {
+                if cy >= self.paint.px(48.0) {
+                    let step_up = delta > 0;
+                    if cx < views::tasks_split_x(self.x0(), self.dpi) {
+                        let max = self
+                            .notes
+                            .todos()
+                            .len()
+                            .saturating_sub(views::VISIBLE_TODOS);
+                        if max > 0 {
+                            self.todo_scroll = if step_up {
+                                self.todo_scroll.saturating_sub(1)
+                            } else {
+                                (self.todo_scroll + 1).min(max)
+                            };
+                            self.render();
+                        }
+                        return;
+                    }
+                    if self.editing != Some(views::EditTarget::Note) {
+                        let max = self
+                            .note_line_count()
+                            .saturating_sub(views::VISIBLE_NOTE_LINES);
+                        if max > 0 {
+                            self.note_scroll = if step_up {
+                                self.note_scroll.saturating_sub(1)
+                            } else {
+                                (self.note_scroll + 1).min(max)
+                            };
+                            self.render();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if self.editing.is_some() {
+            return;
+        }
         if let Mode::Open(cur) = self.mode {
             let i = Tab::ALL.iter().position(|t| *t == cur).unwrap_or(0) as i32;
             let n = Tab::ALL.len() as i32;
@@ -1919,7 +2288,10 @@ impl Notch {
     }
 
     fn interacting(&self) -> bool {
-        self.tracking || matches!(self.mode, Mode::Open(_) | Mode::Drop) || self.grace
+        self.tracking
+            || matches!(self.mode, Mode::Open(_) | Mode::Drop)
+            || self.grace
+            || self.editing.is_some()
     }
 
     fn update_visibility(&mut self) {
@@ -2121,7 +2493,7 @@ impl Notch {
                 }
             }
             T_LEAVE => {
-                if !self.tracking && !self.send_pinned() {
+                if !self.tracking && !self.send_pinned() && self.editing.is_none() {
                     self.dispatch(Event::Leave);
                 }
             }
@@ -2275,7 +2647,43 @@ fn xy(lp: LPARAM) -> (f32, f32) {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            let active = with(hwnd, |d| d.editing.is_some()).unwrap_or(false);
+            LRESULT(if active { MA_ACTIVATE } else { MA_NOACTIVATE } as isize)
+        }
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                with(hwnd, |d| {
+                    let _ = d.end_edit(false);
+                    if !d.tracking && matches!(d.mode, Mode::Open(_)) {
+                        timer(hwnd, T_LEAVE, motion::LEAVE_GRACE_MS);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            with(hwnd, |d| {
+                let _ = d.end_edit(false);
+                if !d.tracking && matches!(d.mode, Mode::Open(_)) {
+                    timer(hwnd, T_LEAVE, motion::LEAVE_GRACE_MS);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            with(hwnd, |d| d.on_char(wp.0 as u32));
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let restore = with(hwnd, |d| d.on_keydown(wp.0 as u16)).flatten();
+            if let Some(fg) = restore {
+                unsafe {
+                    let _ = SetForegroundWindow(HWND(fg as *mut _));
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = xy(lp);
             if with(hwnd, |d| d.on_down(x, y)).unwrap_or(false) {
@@ -2356,7 +2764,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if with(hwnd, |d| d.on_up()).unwrap_or(false) {
                 return LRESULT(0);
             }
-            with(hwnd, |d| d.on_click(x, y));
+            let focus_edit = with(hwnd, |d| d.on_click(x, y)).unwrap_or(false);
+            if focus_edit {
+                azr_platform::wins::focus::force_foreground(hwnd.0 as isize);
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd));
+                }
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

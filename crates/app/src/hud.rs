@@ -42,8 +42,18 @@ const T_HIDE0: usize = 1;
 const T_DWELL0: usize = 3;
 const T_RECONF: usize = 5;
 const T_FIN0: usize = 6;
+const T_OSD_SWEEP: usize = 8;
+const T_OSD_UNCLOAK: usize = 9;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn intercepts_volume_keys() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+        && ENABLED.load(Ordering::Relaxed)
+        && !crate::fullscreen::on_selected()
+        && audio::latest().available
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -76,6 +86,7 @@ pub struct Hud {
     bars: Vec<Bar>,
     dragging: Option<usize>,
     last_glyph: [String; 2],
+    osd_sweep_step: u8,
 }
 
 fn xy_y(lp: LPARAM) -> f32 {
@@ -350,11 +361,14 @@ impl Hud {
                 bars,
                 dragging: None,
                 last_glyph: [String::new(), String::new()],
+                osd_sweep_step: 0,
             });
             hud.update_values(false);
             hud.update_title(0);
             hud.update_title(1);
             SetWindowLongPtrW(ctl, GWLP_USERDATA, Box::into_raw(hud) as isize);
+            osd::install_hook();
+            ACTIVE.store(true, Ordering::Relaxed);
             services::register_hud(ctl);
             crate::prefs::listen(ctl);
             log::line("hud", &format!("dibuat tier={tier:?} dpi={dpi}"));
@@ -574,6 +588,15 @@ impl Hud {
         }
     }
 
+    fn trigger_osd_suppress(&mut self) {
+        osd::suppress_now();
+        self.osd_sweep_step = 0;
+        unsafe {
+            SetTimer(Some(self.hwnd), T_OSD_SWEEP, 25, None);
+            SetTimer(Some(self.hwnd), T_OSD_UNCLOAK, 4000, None);
+        }
+    }
+
     fn on_message(&mut self, m: u32, w: WPARAM, l: LPARAM) {
         match m {
             crate::fullscreen::WM_FULLSCREEN => {
@@ -588,14 +611,14 @@ impl Hud {
             WM_VOLUME | WM_BRIGHT if crate::fullscreen::on_selected() => {}
             WM_VOLUME => {
                 if ENABLED.load(Ordering::Relaxed) {
-                    osd::hide_native();
+                    self.trigger_osd_suppress();
                 }
                 self.update_values(true);
                 self.show(0);
             }
             WM_BRIGHT => {
                 if ENABLED.load(Ordering::Relaxed) {
-                    osd::hide_native();
+                    self.trigger_osd_suppress();
                 }
                 self.update_values(true);
                 self.show(1);
@@ -676,6 +699,20 @@ impl Hud {
                         self.show(i);
                         self.hold(i);
                     }
+                    T_OSD_SWEEP => {
+                        if ENABLED.load(Ordering::Relaxed) {
+                            osd::hide_native();
+                        }
+                        const DELAYS: [u32; 3] = [80, 180, 350];
+                        let step = self.osd_sweep_step as usize;
+                        if step < DELAYS.len() {
+                            self.osd_sweep_step += 1;
+                            unsafe {
+                                SetTimer(Some(self.hwnd), T_OSD_SWEEP, DELAYS[step], None);
+                            }
+                        }
+                    }
+                    T_OSD_UNCLOAK => osd::uncloak_hidden(),
                     T_RECONF => {}
                     _ => {}
                 }

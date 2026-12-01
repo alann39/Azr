@@ -117,6 +117,8 @@ fn parse_args() -> Args {
 
 fn release_all(why: &str) {
     log::line("exit", why);
+    azr_platform::osd::restore_all();
+    log::line("exit", "osd ok");
     azr_platform::shell::appbar::release();
     log::line("exit", "appbar ok");
     fx::restore_all();
