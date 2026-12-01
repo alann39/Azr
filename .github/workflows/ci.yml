@@ -22,3 +22,13 @@ jobs:
           name: azr-portable-windows
           path: dist/build-*/Azr-*-portable.zip
           if-no-files-found: error
+      - name: Capture preview screenshots
+        shell: pwsh
+        continue-on-error: true
+        run: pwsh -STA -File .github/workflows/capture-preview.ps1
+      - name: Upload preview screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: azr-preview-screenshots
+          path: dist/previews/*.png
+          if-no-files-found: warn

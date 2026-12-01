@@ -323,27 +323,44 @@ fn sleep_stop(stop: &AtomicBool, ms: u64) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
-fn synthetic_from_env(val: &str) -> Notif {
-    let parts: Vec<&str> = val.splitn(3, '|').map(str::trim).collect();
-    let (app, title, body) = match parts.as_slice() {
-        [a, t, b] if !a.is_empty() && !t.is_empty() => (*a, *t, *b),
-        _ => (
-            "WhatsApp",
-            "Test Notification",
-            "Hello from Azr Notch notifications!",
-        ),
-    };
+fn synthetic_from_env(val: &str) -> Vec<Notif> {
     let now = crate::time::local_now();
-    Notif {
-        id: -1,
-        app_id: app.to_string(),
-        app_name: friendly_app_name(app),
-        title: title.to_string(),
-        body: body.to_string(),
-        time_label: format!("{:02}:{:02}", now.hour, now.minute),
-        arrival_ms: tracker::now_ms(),
-        unread: true,
+    let now_unix = tracker::now_ms();
+    let entries: Vec<&str> = val
+        .split(";;")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
     }
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let parts: Vec<&str> = item.splitn(3, '|').map(str::trim).collect();
+            let (app, title, body) = match parts.as_slice() {
+                [a, t, b] if !a.is_empty() && !t.is_empty() => (*a, *t, *b),
+                [a, t] if !a.is_empty() && !t.is_empty() => (*a, *t, ""),
+                _ => (
+                    "WhatsApp",
+                    "Test Notification",
+                    "Hello from Azr Notch notifications!",
+                ),
+            };
+            let mins = (now.hour * 60 + now.minute + 1440 - (idx as u32 % 1440)) % 1440;
+            Notif {
+                id: -1 - idx as i64,
+                app_id: app.to_string(),
+                app_name: friendly_app_name(app),
+                title: title.to_string(),
+                body: body.to_string(),
+                time_label: format!("{:02}:{:02}", mins / 60, mins % 60),
+                arrival_ms: now_unix - idx as i64 * 60_000,
+                unread: true,
+            }
+        })
+        .collect()
 }
 
 pub fn spawn(on_change: impl Fn() + Send + 'static) -> Watch {
@@ -386,11 +403,13 @@ pub fn spawn(on_change: impl Fn() + Send + 'static) -> Watch {
             }
             if !test_sent {
                 if let Some(val) = &test_val {
-                    if elapsed_ms >= 2500 {
+                    if elapsed_ms >= 750 {
                         test_sent = true;
-                        let n = synthetic_from_env(val);
-                        if tx.send(Batch::Synthetic(n)).is_err() {
-                            break;
+                        let list = synthetic_from_env(val);
+                        for n in list.into_iter().rev() {
+                            if tx.send(Batch::Synthetic(n)).is_err() {
+                                return;
+                            }
                         }
                         on_change();
                     }

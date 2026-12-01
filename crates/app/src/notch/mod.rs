@@ -79,6 +79,7 @@ const T_SENDDONE: usize = 20;
 const T_TESTSEND: usize = 21;
 const T_TAB_HOLD: usize = 22;
 const T_NOTIF_UNCLOAK: usize = 23;
+const T_TESTOPEN: usize = 24;
 const TAB_HOLD_MS: u32 = 1000;
 const SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
@@ -559,6 +560,9 @@ impl Notch {
             crate::prefs::listen(hwnd);
             if std::env::var_os("AZR_TEST_SEND").is_some() {
                 timer(hwnd, T_TESTSEND, 2500);
+            }
+            if std::env::var_os("AZR_OPEN_TAB").is_some() {
+                timer(hwnd, T_TESTOPEN, 1800);
             }
             log::line(
                 "notch",
@@ -2867,6 +2871,17 @@ impl Notch {
                 kill(self.hwnd, T_TESTSEND);
                 if let Ok(p) = std::env::var("AZR_TEST_SEND") {
                     self.start_send(p.split(';').map(|s| s.to_string()).collect());
+                }
+            }
+            T_TESTOPEN => {
+                if let Ok(val) = std::env::var("AZR_OPEN_TAB") {
+                    if val.eq_ignore_ascii_case("default") {
+                        self.dispatch(Event::Click);
+                    } else if let Some(t) = Tab::from_key(&val) {
+                        self.mode = Mode::Open(t);
+                        self.refresh();
+                        self.update_visibility();
+                    }
                 }
             }
             T_DLDONE => {
