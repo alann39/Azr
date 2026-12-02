@@ -4,7 +4,9 @@
   #error PayloadDir must point to the binary-only staging folder.
 #endif
 
-#define AzrVersion "0.1.10"
+#ifndef AzrVersion
+  #define AzrVersion "0.1.10"
+#endif
 #ifdef Windows10Preview
   #define AzrMinVersion "10.0.19045"
   #define AzrSetupName "Azr-Setup-Windows10-x64"
@@ -50,6 +52,7 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+Name: autostart; Description: "Launch Azr at Windows login"; Flags: checkedonce
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
@@ -67,6 +70,7 @@ Name: "{autoprograms}\Azr"; Filename: "{app}\azr.exe"; Parameters: "--open-setti
 Name: "{autodesktop}\Azr"; Filename: "{app}\azr.exe"; Parameters: "--open-settings"; WorkingDir: "{app}"; IconFilename: "{app}\azr.exe"; Tasks: desktopicon
 
 [Run]
+Filename: "{app}\azr.exe"; Parameters: "--register-autostart"; WorkingDir: "{app}"; Flags: runhidden skipifsilent; Tasks: autostart
 Filename: "{app}\azr.exe"; Description: "Open Azr"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\azr.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent; Check: IsAzrUpdate
 
@@ -83,5 +87,14 @@ begin
       Result := True;
       Exit;
     end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    if RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Azr') then
+      RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Azr');
   end;
 end;

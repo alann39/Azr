@@ -17,6 +17,10 @@ fn file() -> std::path::PathBuf {
     paths::config_dir().join("settings.cfg")
 }
 
+pub fn exists() -> bool {
+    file().is_file()
+}
+
 pub fn init() -> bool {
     let (s, fresh) = match std::fs::read_to_string(file()) {
         Ok(text) => (Settings::parse(&text), false),

@@ -153,6 +153,21 @@ fn main() {
         }
         return;
     }
+    if std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--register-autostart")
+    {
+        log::init(paths::log());
+        if let Ok(exe) = std::env::current_exe() {
+            let res = azr_platform::startup::set(true, &exe);
+            log::line("startup", &format!("register-autostart hasil={res:?}"));
+        }
+        if prefs::exists() {
+            let _ = prefs::init();
+            prefs::update(|s| s.autostart = true);
+        }
+        return;
+    }
     let args = parse_args();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -188,6 +203,9 @@ fn main() {
     }
 
     let first_launch = prefs::init();
+    if first_launch && mainwin::has_autostart_for_current_exe() {
+        prefs::update(|s| s.autostart = true);
+    }
     let pref = prefs::get();
     let host = match azr_ui::host::Host::new() {
         Ok(h) => h,

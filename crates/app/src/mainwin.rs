@@ -134,6 +134,14 @@ fn remove_tray(hwnd: HWND) {
 pub static TAKEOVER_ALLOWED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub fn has_autostart_for_current_exe() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let want = azr_platform::startup::command_for(&exe);
+    azr_platform::startup::current().is_some_and(|cur| cur.eq_ignore_ascii_case(&want))
+}
+
 pub fn apply_autostart() {
     use azr_platform::startup;
     let want = crate::prefs::get().autostart;

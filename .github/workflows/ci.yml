@@ -13,9 +13,101 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Tests
         run: cargo test --locked --workspace
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $isccCmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          $found = @(
+            $(if ($isccCmd) { $isccCmd.Source }),
+            $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }),
+            $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe' })
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to install Inno Setup.' }
+          } else {
+            Write-Output "Inno Setup found: $found"
+          }
       - name: Release
         shell: pwsh
-        run: ./build.ps1 -SkipTests
+        run: ./build.ps1 -SkipTests -Installer
+      - name: Verify installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem -Path 'dist' -Filter 'Azr-Setup-Windows11-x64.exe' -Recurse | Select-Object -First 1
+          if (-not $setup) { throw 'Azr-Setup-Windows11-x64.exe not found under dist/.' }
+          $hash = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash
+          Write-Output "Installer=$($setup.FullName) bytes=$($setup.Length) sha256=$hash"
+
+          $exe = (Resolve-Path 'target\release\azr.exe').Path
+          $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $cfgDir = Join-Path $env:TEMP ('azr-autostart-ci-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force $cfgDir | Out-Null
+          Set-Content -LiteralPath (Join-Path $cfgDir 'settings.cfg') -Value "autostart=false`n" -Encoding UTF8
+          $savedCfgDir = $env:AZR_CONFIG_DIR
+          try {
+            $env:AZR_CONFIG_DIR = $cfgDir
+            $proc = Start-Process -FilePath $exe -ArgumentList '--register-autostart' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "--register-autostart exited with $($proc.ExitCode)" }
+            $regVal = (Get-ItemProperty -Path $runKey -Name 'Azr' -ErrorAction Stop).Azr
+            $expected = "`"$exe`""
+            if ($regVal -ne $expected) {
+              throw "Run registry value mismatch: got '$regVal', expected '$expected'"
+            }
+            $cfgText = Get-Content -LiteralPath (Join-Path $cfgDir 'settings.cfg') -Raw
+            if ($cfgText -notmatch '(?m)^autostart=true\r?$') {
+              throw "settings.cfg was not updated with autostart=true"
+            }
+            Write-Output "Verified --register-autostart updated HKCU Run and settings.cfg"
+          } finally {
+            $env:AZR_CONFIG_DIR = $savedCfgDir
+            Remove-ItemProperty -Path $runKey -Name 'Azr' -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $cfgDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          $buildNum = [Environment]::OSVersion.Version.Build
+          Write-Output "Runner OS Build=$buildNum"
+          if ($buildNum -ge 22000) {
+            $installDir = Join-Path $env:TEMP ('azr-install-ci-' + [guid]::NewGuid().ToString('N'))
+            try {
+              $inst = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$installDir" -Wait -PassThru
+              if ($inst.ExitCode -ne 0) { throw "Silent install exited with $($inst.ExitCode)" }
+              foreach ($rel in @('azr.exe','azr-guard.exe','vcruntime140.dll','vcruntime140_1.dll','unins000.exe','brand\azr-liquid-glass.png','fonts')) {
+                if (-not (Test-Path -LiteralPath (Join-Path $installDir $rel))) {
+                  throw "Missing installed item: $rel"
+                }
+              }
+              Set-ItemProperty -Path $runKey -Name 'Azr' -Value "`"$(Join-Path $installDir 'azr.exe')`""
+              $unins = Start-Process -FilePath (Join-Path $installDir 'unins000.exe') -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
+              if ($unins.ExitCode -ne 0) { throw "Silent uninstall exited with $($unins.ExitCode)" }
+              $deadline = (Get-Date).AddSeconds(20)
+              while ((Get-Date) -lt $deadline) {
+                $exeExists = Test-Path -LiteralPath (Join-Path $installDir 'azr.exe')
+                $runProp = Get-ItemProperty -Path $runKey -Name 'Azr' -ErrorAction SilentlyContinue
+                if (-not $exeExists -and -not $runProp) { break }
+                Start-Sleep -Milliseconds 250
+              }
+              if (Test-Path -LiteralPath (Join-Path $installDir 'azr.exe')) {
+                throw 'azr.exe still present after uninstall'
+              }
+              if (Get-ItemProperty -Path $runKey -Name 'Azr' -ErrorAction SilentlyContinue) {
+                throw 'HKCU Run Azr entry still present after uninstall'
+              }
+              Write-Output 'Verified silent install and uninstall cleanup'
+            } finally {
+              Remove-ItemProperty -Path $runKey -Name 'Azr' -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          } else {
+            Write-Output "Skipped silent install execution: runner OS build $buildNum < 22000 (MinVersion=10.0.22000 targets Windows 11)"
+          }
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: azr-installer-windows11-x64
+          path: dist/build-*/Azr-Setup-Windows11-x64.exe
+          if-no-files-found: error
       - name: Upload portable build
         uses: actions/upload-artifact@v4
         with:
