@@ -1,6 +1,193 @@
 use std::collections::HashSet;
 
 pub const MAX_NOTIFS: usize = 32;
+pub const DEFAULT_BANNER_HIDE_S: u8 = 5;
+pub const BANNER_RESUME_MIN_MS: i64 = 1500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum BannerPhase {
+    #[default]
+    Hidden,
+    Pending,
+    Showing {
+        started_at: i64,
+        remaining_ms: i64,
+        paused: bool,
+    },
+    Sticky,
+}
+
+/// Lifecycle state for the compact notification banner auto-hide timer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BannerTimer {
+    phase: BannerPhase,
+}
+
+impl BannerTimer {
+    pub fn wants_banner(&self) -> bool {
+        !matches!(self.phase, BannerPhase::Hidden)
+    }
+
+    pub fn clear(&mut self) {
+        self.phase = BannerPhase::Hidden;
+    }
+
+    pub fn trigger(&mut self, duration_ms: i64) {
+        self.phase = if duration_ms <= 0 {
+            BannerPhase::Sticky
+        } else {
+            BannerPhase::Pending
+        };
+    }
+
+    pub fn set_duration(&mut self, duration_ms: i64, now_ms: i64) {
+        match self.phase {
+            BannerPhase::Hidden => {}
+            BannerPhase::Pending => {
+                if duration_ms <= 0 {
+                    self.phase = BannerPhase::Sticky;
+                }
+            }
+            BannerPhase::Sticky => {
+                if duration_ms > 0 {
+                    self.phase = BannerPhase::Pending;
+                }
+            }
+            BannerPhase::Showing {
+                started_at,
+                remaining_ms,
+                paused,
+            } => {
+                if duration_ms <= 0 {
+                    self.phase = BannerPhase::Sticky;
+                    return;
+                }
+                let rem = if paused {
+                    remaining_ms
+                } else {
+                    (remaining_ms - now_ms.saturating_sub(started_at)).max(0)
+                };
+                let next = rem.min(duration_ms);
+                self.phase = if next == 0 {
+                    BannerPhase::Hidden
+                } else {
+                    BannerPhase::Showing {
+                        started_at: now_ms,
+                        remaining_ms: next,
+                        paused,
+                    }
+                };
+            }
+        }
+    }
+
+    pub fn sync_display(
+        &mut self,
+        visible_on_screen: bool,
+        hovered: bool,
+        duration_ms: i64,
+        now_ms: i64,
+    ) -> Option<i64> {
+        loop {
+            match self.phase {
+                BannerPhase::Hidden => return None,
+                BannerPhase::Sticky => {
+                    if duration_ms > 0 {
+                        self.phase = BannerPhase::Pending;
+                        continue;
+                    }
+                    return None;
+                }
+                BannerPhase::Pending => {
+                    if !visible_on_screen {
+                        return None;
+                    }
+                    if duration_ms <= 0 {
+                        self.phase = BannerPhase::Sticky;
+                        return None;
+                    }
+                    self.phase = BannerPhase::Showing {
+                        started_at: now_ms,
+                        remaining_ms: duration_ms,
+                        paused: hovered,
+                    };
+                    return (!hovered).then_some(duration_ms);
+                }
+                BannerPhase::Showing {
+                    started_at,
+                    remaining_ms,
+                    paused,
+                } => {
+                    if duration_ms <= 0 {
+                        self.phase = BannerPhase::Sticky;
+                        return None;
+                    }
+                    if !visible_on_screen {
+                        let rem = if paused {
+                            remaining_ms
+                        } else {
+                            (remaining_ms - now_ms.saturating_sub(started_at)).max(0)
+                        };
+                        self.phase = if rem == 0 {
+                            BannerPhase::Hidden
+                        } else {
+                            BannerPhase::Showing {
+                                started_at: now_ms,
+                                remaining_ms: rem,
+                                paused: true,
+                            }
+                        };
+                        return None;
+                    }
+                    if hovered {
+                        let rem = if paused {
+                            remaining_ms
+                        } else {
+                            (remaining_ms - now_ms.saturating_sub(started_at)).max(0)
+                        };
+                        self.phase = BannerPhase::Showing {
+                            started_at: now_ms,
+                            remaining_ms: rem,
+                            paused: true,
+                        };
+                        return None;
+                    }
+                    if paused {
+                        let grace = BANNER_RESUME_MIN_MS.min(duration_ms);
+                        let rem = remaining_ms.max(grace).min(duration_ms);
+                        self.phase = BannerPhase::Showing {
+                            started_at: now_ms,
+                            remaining_ms: rem,
+                            paused: false,
+                        };
+                        return Some(rem);
+                    }
+                    let rem = (remaining_ms - now_ms.saturating_sub(started_at)).max(0);
+                    if rem == 0 {
+                        self.phase = BannerPhase::Hidden;
+                        return None;
+                    }
+                    return Some(rem);
+                }
+            }
+        }
+    }
+
+    pub fn tick(&mut self, now_ms: i64) -> bool {
+        if let BannerPhase::Showing {
+            started_at,
+            remaining_ms,
+            paused: false,
+        } = self.phase
+        {
+            if now_ms.saturating_sub(started_at) >= remaining_ms {
+                self.phase = BannerPhase::Hidden;
+                return true;
+            }
+        }
+        false
+    }
+}
 
 const WINDOWS_TO_UNIX_EPOCH_100NS: i64 = 116_444_736_000_000_000;
 
@@ -505,5 +692,86 @@ mod tests {
 
         assert!(inbox.clear_all());
         assert!(inbox.items().is_empty());
+    }
+
+    #[test]
+    fn banner_timer_auto_hides_without_clearing_inbox_unread() {
+        let mut inbox = Inbox::default();
+        assert!(inbox.ingest(vec![mk(1, 1000, "WhatsApp", "Hi")]).new_unread == 0);
+        assert_eq!(
+            inbox
+                .ingest(vec![mk(2, 2000, "WhatsApp", "Ping")])
+                .new_unread,
+            1
+        );
+
+        let mut bt = BannerTimer::default();
+        assert!(!bt.wants_banner());
+        bt.trigger(5000);
+        assert!(bt.wants_banner());
+        assert_eq!(bt.sync_display(true, false, 5000, 100), Some(5000));
+        assert!(!bt.tick(5099));
+        assert!(bt.wants_banner());
+        assert!(bt.tick(5100));
+        assert!(!bt.wants_banner());
+        assert_eq!(inbox.unread_count(), 1);
+    }
+
+    #[test]
+    fn banner_timer_pauses_on_hover_and_applies_leave_grace() {
+        let mut bt = BannerTimer::default();
+        bt.trigger(5000);
+        assert_eq!(bt.sync_display(true, false, 5000, 0), Some(5000));
+        assert_eq!(bt.sync_display(true, true, 5000, 4500), None);
+        assert!(!bt.tick(60_000));
+        assert!(bt.wants_banner());
+
+        assert_eq!(bt.sync_display(true, false, 5000, 60_000), Some(1500));
+        assert!(!bt.tick(61_499));
+        assert!(bt.tick(61_500));
+        assert!(!bt.wants_banner());
+    }
+
+    #[test]
+    fn banner_timer_defers_while_hidden_or_fullscreen_and_resets_on_burst() {
+        let mut bt = BannerTimer::default();
+        bt.trigger(5000);
+        assert_eq!(bt.sync_display(false, false, 5000, 0), None);
+        assert!(!bt.tick(30_000));
+        assert!(bt.wants_banner());
+
+        // Returning to desktop starts the full duration.
+        assert_eq!(bt.sync_display(true, false, 5000, 30_000), Some(5000));
+        // Burst arrival at 33_000ms resets back to full 5000ms.
+        bt.trigger(5000);
+        assert_eq!(bt.sync_display(true, false, 5000, 33_000), Some(5000));
+        assert!(!bt.tick(37_999));
+        assert!(bt.tick(38_000));
+
+        // Interrupting mid-countdown preserves remaining time across fullscreen.
+        bt.trigger(5000);
+        assert_eq!(bt.sync_display(true, false, 5000, 40_000), Some(5000));
+        assert_eq!(bt.sync_display(false, false, 5000, 42_000), None);
+        assert_eq!(bt.sync_display(true, false, 5000, 50_000), Some(3000));
+        assert!(bt.tick(53_000));
+    }
+
+    #[test]
+    fn banner_timer_supports_sticky_off_mode_and_clear() {
+        let mut bt = BannerTimer::default();
+        bt.trigger(0);
+        assert!(bt.wants_banner());
+        assert_eq!(bt.sync_display(true, false, 0, 0), None);
+        assert!(!bt.tick(999_999));
+        assert!(bt.wants_banner());
+
+        bt.set_duration(3000, 10_000);
+        assert_eq!(bt.sync_display(true, false, 3000, 10_000), Some(3000));
+        bt.set_duration(0, 11_000);
+        assert_eq!(bt.sync_display(true, false, 0, 11_000), None);
+        assert!(bt.wants_banner());
+
+        bt.clear();
+        assert!(!bt.wants_banner());
     }
 }

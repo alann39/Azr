@@ -607,6 +607,7 @@ const VI: &[(&str, &str)] = &[
     ("Esc to finish", "Esc để xong"),
     ("Notif", "Thông báo"),
     ("Notifications", "Thông báo"),
+    ("Notification auto-hide", "Tự ẩn thông báo"),
     ("No notifications", "Chưa có thông báo"),
     (
         "New Windows notifications appear here until dismissed.",

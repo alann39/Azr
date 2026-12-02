@@ -161,6 +161,7 @@ enum Action {
     NotchIdle(u8),
     LyricsCompact,
     NotchDownloads,
+    NotchNotifHide(u8),
     NotchSend,
     LyricsOnline,
     LyricsDir,
@@ -2102,6 +2103,21 @@ impl Win {
                             s.notch_downloads,
                             Action::NotchDownloads,
                         ),
+                        RowDef::Segments(
+                            prefs::tr("Notification auto-hide"),
+                            vec![
+                                (prefs::tr("3s"), Action::NotchNotifHide(3)),
+                                (prefs::tr("5s"), Action::NotchNotifHide(5)),
+                                (prefs::tr("10s"), Action::NotchNotifHide(10)),
+                                (prefs::tr("Off"), Action::NotchNotifHide(0)),
+                            ],
+                            match s.notch_notif_hide_s {
+                                0 => 3,
+                                1..=3 => 0,
+                                4..=7 => 1,
+                                _ => 2,
+                            },
+                        ),
                         RowDef::Toggle(
                             prefs::tr("Send via QR (LAN HTTP, unencrypted, 10 min)"),
                             s.notch_send,
@@ -3441,6 +3457,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 Some(Action::NotchDownloads) => {
                     prefs::update(|s| s.notch_downloads = !s.notch_downloads)
+                }
+                Some(Action::NotchNotifHide(secs)) => {
+                    prefs::update(|s| s.notch_notif_hide_s = secs)
                 }
                 Some(Action::NotchSend) => prefs::update(|s| s.notch_send = !s.notch_send),
                 Some(Action::LyricsOnline) => prefs::update(|s| s.lyrics_online = !s.lyrics_online),

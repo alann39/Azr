@@ -38,7 +38,6 @@ pub enum Action {
     NoteFocus,
     NoteClear,
     NotifDismiss(usize),
-    NotifDismissTop,
     NotifClear,
 }
 
@@ -259,7 +258,7 @@ pub fn draw(
         View::Compact(Activity::Lyrics) => compact_lyrics(p, c, f, d, live),
         View::Compact(Activity::Shelf) => compact_shelf(p, c, f, d),
         View::Compact(Activity::Download) => compact_download(p, c, f, d),
-        View::Compact(Activity::Notif) => compact_notif(p, c, f, d, regions),
+        View::Compact(Activity::Notif) => compact_notif(p, c, f, d),
         View::Compact(Activity::Player) => compact_player(p, c, f, d, regions, live),
         View::Open(tab) => match tab {
             Tab::Play => play(p, c, f, d, regions, live),
@@ -2518,13 +2517,7 @@ fn note_card(
     }
 }
 
-fn compact_notif(
-    p: &mut Painter,
-    c: &ContainerVisual,
-    f: Frame,
-    d: &Data,
-    regions: &mut Vec<Region>,
-) {
+fn compact_notif(p: &mut Painter, c: &ContainerVisual, f: Frame, d: &Data) {
     let Some(top) = d
         .notifs
         .items
@@ -2561,25 +2554,12 @@ fn compact_notif(
         }
     }
 
-    let privacy_shift = if d.privacy.0 && d.privacy.1 {
-        25.0
-    } else {
-        18.0
+    let right_pad = match d.privacy {
+        (true, true) => 25.0,
+        (true, false) | (false, true) => 17.0,
+        (false, false) => 12.0,
     };
-    let del_cx = f.x0 + f.w - p.px(privacy_shift);
-    let n0 = kids(c);
-    p.sym(c, Sym::XCircle, del_cx, cy, 13.0, WHITE, 0.58);
-    regions.push(Region {
-        x: del_cx - p.px(13.0),
-        y: 0.0,
-        w: p.px(26.0),
-        h: f.h,
-        action: Action::NotifDismissTop,
-        vis: group_since(c, n0),
-        center: None,
-    });
-
-    let mut right_edge = del_cx - p.px(14.0);
+    let mut right_edge = f.x0 + f.w - p.px(right_pad);
     if d.notifs.unread > 1 {
         let count_str = d.notifs.unread.min(99).to_string();
         let bw = (p.measure(&count_str, 10.0, 700) + p.px(10.0)).max(p.px(18.0));

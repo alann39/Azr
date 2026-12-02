@@ -84,6 +84,7 @@ const T_TAB_HOLD: usize = 22;
 const T_NOTIF_UNCLOAK: usize = 23;
 const T_TESTOPEN: usize = 24;
 const T_NOTES_SAVE: usize = 25;
+const T_NOTIF_HIDE: usize = 26;
 const TAB_HOLD_MS: u32 = 1000;
 const SEND_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
@@ -370,6 +371,7 @@ pub struct Notch {
     list_wheel: state::WheelStep,
     notif_watch: Option<azr_platform::notif::Watch>,
     inbox: azr_core::notch::notif::Inbox,
+    notif_banner: azr_core::notch::notif::BannerTimer,
     notif_scroll: usize,
     last_compact_notif_id: Option<i64>,
 }
@@ -552,6 +554,7 @@ impl Notch {
                 list_wheel: state::WheelStep::list(),
                 notif_watch: None,
                 inbox: Default::default(),
+                notif_banner: Default::default(),
                 notif_scroll: 0,
                 last_compact_notif_id: None,
             });
@@ -629,7 +632,7 @@ impl Notch {
             download: (crate::prefs::get().notch_downloads
                 && (self.dl.is_some() || self.dl_done.is_some()))
                 || self.send_compact().is_some(),
-            notif: self.inbox.unread_count() > 0,
+            notif: self.inbox.unread_count() > 0 && self.notif_banner.wants_banner(),
             wide_music: crate::prefs::get().notch_idle == 2,
         }
     }
@@ -940,6 +943,38 @@ impl Notch {
         azr_platform::notif::set_suppress(active && !self.overlap.fullscreen);
     }
 
+    fn notif_hide_ms(&self) -> i64 {
+        crate::prefs::get().notch_notif_hide_s as i64 * 1000
+    }
+
+    fn sync_notif_banner(&mut self) {
+        if self.inbox.unread_count() == 0 {
+            self.notif_banner.clear();
+            kill(self.hwnd, T_NOTIF_HIDE);
+            return;
+        }
+        let visible = !self.overlap.fullscreen
+            && self.shown
+            && self.look.view == View::Compact(state::Activity::Notif);
+        let hovered = self.tracking && matches!(self.mode, Mode::Rest | Mode::Peek);
+        let dur = self.notif_hide_ms();
+        let now = self.now_ms();
+        let was_want = self.notif_banner.wants_banner();
+        let delay = self.notif_banner.sync_display(visible, hovered, dur, now);
+        if let Some(ms) = delay {
+            timer(
+                self.hwnd,
+                T_NOTIF_HIDE,
+                (ms + 25).clamp(25, 3_600_000) as u32,
+            );
+        } else {
+            kill(self.hwnd, T_NOTIF_HIDE);
+        }
+        if was_want && !self.notif_banner.wants_banner() {
+            self.refresh();
+        }
+    }
+
     fn clamp_notif_scroll(&mut self) {
         let max = self
             .inbox
@@ -976,8 +1011,14 @@ impl Notch {
                 }
             }
         }
-        if self.mode == Mode::Open(Tab::Notif) && self.inbox.mark_all_read() {
-            changed = true;
+        if self.mode == Mode::Open(Tab::Notif) {
+            if self.inbox.mark_all_read() {
+                changed = true;
+            }
+            self.notif_banner.clear();
+            kill(self.hwnd, T_NOTIF_HIDE);
+        } else if new_unread > 0 {
+            self.notif_banner.trigger(self.notif_hide_ms());
         }
         if new_unread > 0 {
             azr_platform::notif::hide_native_toasts();
@@ -993,6 +1034,7 @@ impl Notch {
                     && new_top_id.is_some()
                 {
                     self.cross_slide_compact_notif();
+                    self.sync_notif_banner();
                     return;
                 }
                 if look.view == View::Open(Tab::Notif) && new_unread > 0 && crate::prefs::get().anim
@@ -1017,10 +1059,12 @@ impl Notch {
                             let _ = keyframes(&self.paint.comp, &o, "Opacity", 0.65, 1.0, 160, 0);
                         }
                     }
+                    self.sync_notif_banner();
                     return;
                 }
             }
             self.refresh();
+            self.sync_notif_banner();
         }
     }
 
@@ -1232,6 +1276,8 @@ impl Notch {
         }
         if new.view == View::Open(Tab::Notif) {
             self.inbox.mark_all_read();
+            self.notif_banner.clear();
+            kill(self.hwnd, T_NOTIF_HIDE);
             self.clamp_notif_scroll();
         }
         if new.view != View::Open(Tab::Tasks) {
@@ -1341,6 +1387,7 @@ impl Notch {
         if view_changed && !first && animate {
             self.intro(opening, tab_dir, new.view);
         }
+        self.sync_notif_banner();
     }
 
     fn apply_size(&mut self, springy: Option<(f32, u32)>) {
@@ -2452,6 +2499,7 @@ impl Notch {
                 timer(self.hwnd, T_DWELL, motion::DWELL_MS);
             }
         }
+        self.sync_notif_banner();
     }
 
     fn on_hover(&mut self, x: f32, y: f32) {
@@ -2497,18 +2545,14 @@ impl Notch {
         self.grace = true;
         timer(self.hwnd, T_GRACE, 800);
         self.update_visibility();
+        self.sync_notif_banner();
     }
 
     fn on_compact_button(&self, x: f32, y: f32) -> bool {
-        (self.look.view == View::Compact(state::Activity::Player)
+        self.look.view == View::Compact(state::Activity::Player)
             && self.regions.iter().any(|r| {
                 r.hit(x, y) && matches!(r.action, Action::PlayPause | Action::Next | Action::Prev)
-            }))
-            || (self.look.view == View::Compact(state::Activity::Notif)
-                && self
-                    .regions
-                    .iter()
-                    .any(|r| r.hit(x, y) && matches!(r.action, Action::NotifDismissTop)))
+            })
     }
 
     fn cursor_client(&self) -> Option<(f32, f32)> {
@@ -2962,6 +3006,10 @@ impl Notch {
             }
             Action::NotifDismiss(i) => {
                 if self.inbox.dismiss_index(i) {
+                    if self.inbox.unread_count() == 0 {
+                        self.notif_banner.clear();
+                        kill(self.hwnd, T_NOTIF_HIDE);
+                    }
                     self.clamp_notif_scroll();
                     self.refresh();
                     if self.mode == Mode::Open(Tab::Notif) && crate::prefs::get().anim {
@@ -2985,20 +3033,10 @@ impl Notch {
                     }
                 }
             }
-            Action::NotifDismissTop => {
-                let was_compact_notif = self.look.view == View::Compact(state::Activity::Notif);
-                if self.inbox.dismiss_latest_unread() {
-                    self.clamp_notif_scroll();
-                    let next_look = state::look(self.mode, state::activity(&self.live()));
-                    if was_compact_notif && next_look == self.look && !self.overlap.fullscreen {
-                        self.cross_slide_compact_notif();
-                    } else {
-                        self.refresh();
-                    }
-                }
-            }
             Action::NotifClear => {
                 if self.inbox.clear_all() {
+                    self.notif_banner.clear();
+                    kill(self.hwnd, T_NOTIF_HIDE);
                     self.notif_scroll = 0;
                     self.refresh();
                 }
@@ -3293,6 +3331,7 @@ impl Notch {
             self.body.stage_y(0.0, 0.8, 90);
             log::line("notch", "tampil");
         }
+        self.sync_notif_banner();
     }
 
     fn publish_notch(&self) {
@@ -3366,6 +3405,8 @@ impl Notch {
                 island_gap(self.dpi) > 0.0,
             );
         }
+        self.notif_banner
+            .set_duration(self.notif_hide_ms(), self.now_ms());
         self.first = true;
         self.refresh();
         log::line(
@@ -3513,6 +3554,13 @@ impl Notch {
                 }
             }
             T_NOTES_SAVE => self.flush_notes(),
+            T_NOTIF_HIDE => {
+                if self.notif_banner.tick(self.now_ms()) {
+                    self.refresh();
+                } else {
+                    self.sync_notif_banner();
+                }
+            }
             T_NOTIF_UNCLOAK => {
                 azr_platform::notif::uncloak_hidden();
             }

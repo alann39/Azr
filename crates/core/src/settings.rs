@@ -347,6 +347,7 @@ pub struct Settings {
     pub lyrics_online: bool,
     pub notch_downloads: bool,
     pub notch_send: bool,
+    pub notch_notif_hide_s: u8,
     pub mac_shortcuts: bool,
     pub downloads_stack: bool,
     pub recent_apps: bool,
@@ -431,6 +432,7 @@ impl Default for Settings {
             lyrics_online: false,
             notch_downloads: true,
             notch_send: false,
+            notch_notif_hide_s: crate::notch::notif::DEFAULT_BANNER_HIDE_S,
             mac_shortcuts: true,
             downloads_stack: true,
             recent_apps: true,
@@ -715,6 +717,12 @@ impl Settings {
                         s.notch_send = b;
                     }
                 }
+                "notch_notif_hide_s" => {
+                    s.notch_notif_hide_s = v
+                        .parse::<i32>()
+                        .map(|n| n.clamp(0, 60) as u8)
+                        .unwrap_or(s.notch_notif_hide_s)
+                }
                 "icon_variant" => {
                     s.icon_variant = v
                         .parse::<i32>()
@@ -974,8 +982,8 @@ impl Settings {
         text.push_str(&format!("dock_hide_delay={}\n", self.dock_hide_delay));
         text.push_str(&format!("main_display={}\n", self.main_display));
         text.push_str(&format!(
-            "quick_power_actions={}\n",
-            self.quick_power_actions
+            "quick_power_actions={}\nnotch_notif_hide_s={}\n",
+            self.quick_power_actions, self.notch_notif_hide_s
         ));
         text
     }
@@ -1413,6 +1421,18 @@ menubar_material=true
         );
         assert_eq!(Settings::parse("battery_pct=9").battery_pct, 2);
         assert_eq!(Settings::default().battery_pct, 2);
+        assert_eq!(Settings::default().notch_notif_hide_s, 5);
+        for secs in [0u8, 3, 5, 10] {
+            let parsed = Settings::parse(&format!("notch_notif_hide_s={secs}\n"));
+            assert_eq!(
+                Settings::parse(&parsed.serialize()).notch_notif_hide_s,
+                secs
+            );
+        }
+        assert_eq!(
+            Settings::parse("notch_notif_hide_s=99").notch_notif_hide_s,
+            60
+        );
     }
 }
 
